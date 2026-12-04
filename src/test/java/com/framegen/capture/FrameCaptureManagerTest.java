@@ -70,4 +70,17 @@ class FrameCaptureManagerTest {
         assertThat(captureManager.isCapturedPostHandThisFrame()).isFalse();
         assertThat(captureManager.getFrameIndex()).isEqualTo(0);
     }
+
+    @Test
+    void testAdvanceFrameInvalidatesStalePostHandWhenSkippedOnGatedFrame() {
+        captureManager.ensureDimensions(800, 600);
+        captureManager.setCapturedPostHandThisFrame(true);
+        captureManager.advanceFrame();
+        assertThat(captureManager.hasPreviousPostHandFrame()).isTrue();
+
+        // Next frame is gated: post-hand capture was skipped, so advanceFrame must invalidate stale post-hand history
+        captureManager.setCapturedPostHandThisFrame(false);
+        captureManager.advanceFrame();
+        assertThat(captureManager.hasPreviousPostHandFrame()).isFalse();
+    }
 }

@@ -2,7 +2,7 @@ package com.framegen.core;
 
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
-import org.joml.Vector3f;
+import org.joml.Vector3d;
 
 public class CameraMatrixTracker {
 
@@ -30,8 +30,10 @@ public class CameraMatrixTracker {
     private float angularDeltaDegrees = 0.0f;
     private float translationDelta = 0.0f;
     private float angularVelocityDegPerSec = 0.0f;
+    private float smoothedAngularVelocityDegPerSec = 0.0f;
     private float translationVelocityBlocksPerSec = 0.0f;
     private float lastFrameDurationSeconds = 0.016666f;
+    private boolean forwardZProjection = false;
 
     private boolean hasPreviousFrame = false;
     private boolean initialized = false;
@@ -66,6 +68,7 @@ public class CameraMatrixTracker {
 
         currentViewMatrix.set(viewMatrix);
         currentProjectionMatrix.set(projectionMatrix);
+        this.forwardZProjection = isForwardZProjection(projectionMatrix);
         currentViewProjectionMatrix.set(projectionMatrix).mul(viewMatrix);
         currentInvViewProjectionMatrix.set(currentViewProjectionMatrix).invert();
 
@@ -79,26 +82,43 @@ public class CameraMatrixTracker {
         initialized = true;
 
         if (hasPreviousFrame) {
-            float deltaX = (float) (currentCamX - previousCamX);
-            float deltaY = (float) (currentCamY - previousCamY);
-            float deltaZ = (float) (currentCamZ - previousCamZ);
-            this.translationDelta = (float) Math.sqrt(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ);
+            double dx = currentCamX - previousCamX;
+            double dy = currentCamY - previousCamY;
+            double dz = currentCamZ - previousCamZ;
+            this.translationDelta = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
 
-            Vector3f prevForward = new Vector3f(-previousViewMatrix.m02(), -previousViewMatrix.m12(), -previousViewMatrix.m22());
-            Vector3f currForward = new Vector3f(-currentViewMatrix.m02(), -currentViewMatrix.m12(), -currentViewMatrix.m22());
-            if (prevForward.lengthSquared() > 0.0001f) {
+            // Compute camera forward vectors in 64-bit double precision and use atan2(|u x v|, u . v)
+            // instead of 32-bit float acos(dot), eliminating float32 ULP noise near dot=1.0 that previously
+            // caused false ~0.115 deg angular spikes and false rateGated triggers at high frame rates.
+            Vector3d prevForward = new Vector3d(-previousViewMatrix.m02(), -previousViewMatrix.m12(), -previousViewMatrix.m22());
+            Vector3d currForward = new Vector3d(-currentViewMatrix.m02(), -currentViewMatrix.m12(), -currentViewMatrix.m22());
+            if (prevForward.lengthSquared() > 1e-12) {
                 prevForward.normalize();
             }
-            if (currForward.lengthSquared() > 0.0001f) {
+            if (currForward.lengthSquared() > 1e-12) {
                 currForward.normalize();
             }
 
-            float dot = Math.max(-1.0f, Math.min(1.0f, prevForward.dot(currForward)));
-            this.angularDeltaDegrees = (float) Math.toDegrees(Math.acos(dot));
+            Vector3d cross = new Vector3d();
+            prevForward.cross(currForward, cross);
+            double crossLen = cross.length();
+            double dot = Math.max(-1.0, Math.min(1.0, prevForward.dot(currForward)));
+            double angleRad = Math.atan2(crossLen, dot);
+            this.angularDeltaDegrees = (float) Math.toDegrees(angleRad);
 
-            double safeDt = Math.max(frameDeltaSeconds, 0.0001);
+            double safeDt = Math.max(frameDeltaSeconds, 0.0005);
             this.angularVelocityDegPerSec = (float) (this.angularDeltaDegrees / safeDt);
             this.translationVelocityBlocksPerSec = (float) (this.translationDelta / safeDt);
+
+            // Smooth angular velocity over a ~20 ms window so a single USB mouse poll landing inside a
+            // short high-FPS frame (e.g., 3-4 ms) never causes false instantaneous rateGated snaps.
+            double emaAlpha = Math.min(1.0, safeDt / 0.020);
+            this.smoothedAngularVelocityDegPerSec = (float) (this.smoothedAngularVelocityDegPerSec * (1.0 - emaAlpha)
+                    + this.angularVelocityDegPerSec * emaAlpha);
+
+            float deltaX = (float) dx;
+            float deltaY = (float) dy;
+            float deltaZ = (float) dz;
 
             // Static world terrain reprojection
             Matrix4f camTranslation = new Matrix4f().translation(deltaX, deltaY, deltaZ);
@@ -124,6 +144,7 @@ public class CameraMatrixTracker {
             this.angularDeltaDegrees = 0.0f;
             this.translationDelta = 0.0f;
             this.angularVelocityDegPerSec = 0.0f;
+            this.smoothedAngularVelocityDegPerSec = 0.0f;
             this.translationVelocityBlocksPerSec = 0.0f;
             this.midToPrevMatrix.identity();
             this.midToCurrMatrix.identity();
@@ -169,7 +190,9 @@ public class CameraMatrixTracker {
         angularDeltaDegrees = 0.0f;
         translationDelta = 0.0f;
         angularVelocityDegPerSec = 0.0f;
+        smoothedAngularVelocityDegPerSec = 0.0f;
         translationVelocityBlocksPerSec = 0.0f;
+        forwardZProjection = false;
         currentViewMatrix.identity();
         currentProjectionMatrix.identity();
         currentViewProjectionMatrix.identity();
@@ -228,7 +251,7 @@ public class CameraMatrixTracker {
         if (!cameraMoved) {
             return false;
         }
-        boolean rateGated = angularVelocityDegPerSec > maxAngularVelocityDegPerSec
+        boolean rateGated = smoothedAngularVelocityDegPerSec > maxAngularVelocityDegPerSec
                 || translationVelocityBlocksPerSec > maxTranslationVelocityBlocksPerSec;
         boolean lagOrSnapGated = angularDeltaDegrees > maxAbsoluteAngleThreshold
                 || lastFrameDurationSeconds > (maxFrameDurationThresholdMs / 1000.0f);
@@ -334,6 +357,21 @@ public class CameraMatrixTracker {
         if (!midToCurrSkyMatrix.isFinite()) {
             midToCurrSkyMatrix.identity();
         }
+    }
+
+    /**
+     * Detects whether a perspective projection matrix uses Forward-Z (negative m32) vs. Blaze3D Reverse-Z (positive m32).
+     */
+    public static boolean isForwardZProjection(Matrix4f projectionMatrix) {
+        return projectionMatrix != null && projectionMatrix.m32() < 0.0f;
+    }
+
+    public synchronized boolean isForwardZProjection() {
+        return forwardZProjection;
+    }
+
+    public synchronized float getSmoothedAngularVelocityDegPerSec() {
+        return smoothedAngularVelocityDegPerSec;
     }
 
     public synchronized Matrix4f getMidToPrevMatrix() {

@@ -1,5 +1,6 @@
 {
   "key.framegen.toggle": "Toggle Frame Generation (2x)",
   "key.framegen.flow_preset": "Cycle Optical Flow Preset (Perf / Quality / Off)",
+  "key.framegen.cadence_pacing": "Cycle Presentation Pacing (Split / Unpaced / Sleep)",
   "category.framegen.general": "Universal Frame Generation"
 }

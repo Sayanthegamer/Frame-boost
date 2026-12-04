@@ -23,7 +23,9 @@ import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 public class ReprojectionShaderPass {
@@ -64,19 +66,25 @@ public class ReprojectionShaderPass {
         uniform int uOpticalFlowQuality;
         uniform float uOpticalFlowRadius;
         uniform float uEntityVelMaxUV;
+        uniform int uIsForwardZ;
+
+        float sampleNormalizedReverseZ(sampler2D depthTex, vec2 uv, bool isForwardZ) {
+            float rawD = texture(depthTex, uv).r;
+            return isForwardZ ? clamp(1.0 - rawD, 0.0, 1.0) : rawD;
+        }
 
         // Phase 1: Reverse-Z Foreground Depth Dilation (5-tap cross kernel for high GPU cache efficiency)
-        // In Blaze3D glClipControl(GL_ZERO_TO_ONE) Reverse-Z, 1.0 = near plane, 0.0 = far sky plane.
+        // In normalized Reverse-Z, 1.0 = near plane, 0.0 = far sky plane.
         // Taking the maximum depth locks onto the foreground silhouette edge without heavy 9-tap bandwidth stalls.
-        float sampleDilatedDepth(sampler2D depthTex, vec2 uv, vec2 dilationStep) {
-            float centerDepth = texture(depthTex, uv).r;
+        float sampleDilatedDepth(sampler2D depthTex, vec2 uv, vec2 dilationStep, bool isForwardZ) {
+            float centerDepth = sampleNormalizedReverseZ(depthTex, uv, isForwardZ);
             if (DepthDilationRadius <= 0.001) {
                 return centerDepth;
             }
-            float dN = texture(depthTex, clamp(uv + vec2(0.0, dilationStep.y), vec2(0.0005), vec2(0.9995))).r;
-            float dS = texture(depthTex, clamp(uv - vec2(0.0, dilationStep.y), vec2(0.0005), vec2(0.9995))).r;
-            float dE = texture(depthTex, clamp(uv + vec2(dilationStep.x, 0.0), vec2(0.0005), vec2(0.9995))).r;
-            float dW = texture(depthTex, clamp(uv - vec2(dilationStep.x, 0.0), vec2(0.0005), vec2(0.9995))).r;
+            float dN = sampleNormalizedReverseZ(depthTex, clamp(uv + vec2(0.0, dilationStep.y), vec2(0.0005), vec2(0.9995)), isForwardZ);
+            float dS = sampleNormalizedReverseZ(depthTex, clamp(uv - vec2(0.0, dilationStep.y), vec2(0.0005), vec2(0.9995)), isForwardZ);
+            float dE = sampleNormalizedReverseZ(depthTex, clamp(uv + vec2(dilationStep.x, 0.0), vec2(0.0005), vec2(0.9995)), isForwardZ);
+            float dW = sampleNormalizedReverseZ(depthTex, clamp(uv - vec2(dilationStep.x, 0.0), vec2(0.0005), vec2(0.9995)), isForwardZ);
             return max(centerDepth, max(max(dN, dS), max(dE, dW)));
         }
 
@@ -168,6 +176,9 @@ public class ReprojectionShaderPass {
                 vec3 cN = texture(CurrentColorSampler, candUvN).rgb;
                 vec3 cP = texture(PreviousColorSampler, candUvP).rgb;
                 float rawCost = computePhotometricCost(cN, cP);
+                if (rawCost + 0.012 - 0.25 >= bestScore) {
+                    continue;
+                }
 
                 vec3 cPrevAtN = texture(PreviousColorSampler, candUvN).rgb;
                 vec3 cCurrAtP = texture(CurrentColorSampler, candUvP).rgb;
@@ -206,6 +217,9 @@ public class ReprojectionShaderPass {
                     vec3 cN = texture(CurrentColorSampler, candUvN).rgb;
                     vec3 cP = texture(PreviousColorSampler, candUvP).rgb;
                     float rawCost = computePhotometricCost(cN, cP);
+                    if (rawCost + 0.012 - 0.25 >= bestScore) {
+                        continue;
+                    }
 
                     vec3 cPrevAtN = texture(PreviousColorSampler, candUvN).rgb;
                     vec3 cCurrAtP = texture(CurrentColorSampler, candUvP).rgb;
@@ -236,6 +250,9 @@ public class ReprojectionShaderPass {
                     vec3 cN = texture(CurrentColorSampler, candUvN).rgb;
                     vec3 cP = texture(PreviousColorSampler, candUvP).rgb;
                     float rawCost = computePhotometricCost(cN, cP);
+                    if (rawCost + 0.012 - 0.25 >= bestScore) {
+                        continue;
+                    }
 
                     vec3 cPrevAtN = texture(PreviousColorSampler, candUvN).rgb;
                     vec3 cCurrAtP = texture(CurrentColorSampler, candUvP).rgb;
@@ -305,53 +322,51 @@ public class ReprojectionShaderPass {
             vec2 safeScreen = max(ScreenSize, vec2(1.0));
             vec2 texelSize = 1.0 / safeScreen;
             vec2 dilationStep = texelSize * max(DepthDilationRadius, 0.0);
+            bool isForwardZ = (uIsForwardZ != 0);
+
+            // Pure rotation sky warping coordinates at far plane z = 0.0 (also used to bound translational parallax)
+            vec4 skyPoint = vec4(texCoord * 2.0 - 1.0, 0.0, 1.0);
+            vec4 cSkyCurr = MidToCurrSkyMatrix * skyPoint;
+            vec4 cSkyPrev = MidToPrevSkyMatrix * skyPoint;
+            vec2 uvSkyCurr = (cSkyCurr.xy / max(cSkyCurr.w, 0.00001)) * 0.5 + 0.5;
+            vec2 uvSkyPrev = (cSkyPrev.xy / max(cSkyPrev.w, 0.00001)) * 0.5 + 0.5;
 
             // 1. Initial 5-tap Reverse-Z dilated depth seeds from both frames at current midpoint screen coordinate
-            float dN = sampleDilatedDepth(CurrentDepthSampler, texCoord, dilationStep);
-            float dP = sampleDilatedDepth(PreviousDepthSampler, texCoord, dilationStep);
+            float dN = sampleDilatedDepth(CurrentDepthSampler, texCoord, dilationStep, isForwardZ);
+            float dP = sampleDilatedDepth(PreviousDepthSampler, texCoord, dilationStep, isForwardZ);
 
             // Iterative refinement pass 1 & 2 for Frame N candidate (single-tap inside loop to preserve GPU memory bandwidth)
-            // In Blaze3D with glClipControl(GL_ZERO_TO_ONE), zNDC == depth in [0, 1]
             for (int i = 0; i < 2; ++i) {
-                float zN = dN;
+                float zN = min(dN, 0.25);
                 vec4 pN = vec4(texCoord * 2.0 - 1.0, zN, 1.0);
                 vec4 cN = MidToCurrMatrix * pN;
                 if (cN.w > 0.0) {
                     vec2 uvN = (cN.xy / max(cN.w, 0.00001)) * 0.5 + 0.5;
                     if (uvN.x >= 0.0 && uvN.x <= 1.0 && uvN.y >= 0.0 && uvN.y <= 1.0) {
-                        dN = texture(CurrentDepthSampler, uvN).r;
+                        dN = sampleNormalizedReverseZ(CurrentDepthSampler, uvN, isForwardZ);
                     }
                 }
             }
 
             // Iterative refinement pass 1 & 2 for Frame N-1 candidate
             for (int i = 0; i < 2; ++i) {
-                float zP = dP;
+                float zP = min(dP, 0.25);
                 vec4 pP = vec4(texCoord * 2.0 - 1.0, zP, 1.0);
                 vec4 cP = MidToPrevMatrix * pP;
                 if (cP.w > 0.0) {
                     vec2 uvP = (cP.xy / max(cP.w, 0.00001)) * 0.5 + 0.5;
                     if (uvP.x >= 0.0 && uvP.x <= 1.0 && uvP.y >= 0.0 && uvP.y <= 1.0) {
-                        dP = texture(PreviousDepthSampler, uvP).r;
+                        dP = sampleNormalizedReverseZ(PreviousDepthSampler, uvP, isForwardZ);
                     }
                 }
             }
 
             // Arbitrate Single Midpoint Surface:
-            // In Reverse-Z, larger depth is nearer surface: dMid = max(dN, dP)
+            // In normalized Reverse-Z, larger depth is nearer surface: dMid = max(dN, dP)
             float dMid = max(dN, dP);
 
             // Sky Decision: Sky (dMid <= 0.0001) is evaluated strictly after refinement
-            // In GL_ZERO_TO_ONE Reverse-Z, far sky plane is z = 0.0
             if (dMid <= 0.0001) {
-                // Pure rotation sky warping at far plane z = 0.0
-                vec4 skyPoint = vec4(texCoord * 2.0 - 1.0, 0.0, 1.0);
-                vec4 cSkyCurr = MidToCurrSkyMatrix * skyPoint;
-                vec4 cSkyPrev = MidToPrevSkyMatrix * skyPoint;
-
-                vec2 uvSkyCurr = (cSkyCurr.xy / max(cSkyCurr.w, 0.00001)) * 0.5 + 0.5;
-                vec2 uvSkyPrev = (cSkyPrev.xy / max(cSkyPrev.w, 0.00001)) * 0.5 + 0.5;
-
                 bool skyCurrValid = (uvSkyCurr.x >= 0.0 && uvSkyCurr.x <= 1.0 && uvSkyCurr.y >= 0.0 && uvSkyCurr.y <= 1.0 && cSkyCurr.w > 0.0);
                 bool skyPrevValid = (uvSkyPrev.x >= 0.0 && uvSkyPrev.x <= 1.0 && uvSkyPrev.y >= 0.0 && uvSkyPrev.y <= 1.0 && cSkyPrev.w > 0.0);
 
@@ -377,8 +392,8 @@ public class ReprojectionShaderPass {
             }
 
             // 2. Validate BOTH Sources against single mid-surface point P_mid
-            // In GL_ZERO_TO_ONE, zNDC == dMid
-            float zNDC = dMid;
+            // Cap world zNDC at 0.25 (0.20m minimum world geometry distance) so near-plane shader depth artifacts never explode parallax
+            float zNDC = min(dMid, 0.25);
             vec4 pMid = vec4(texCoord * 2.0 - 1.0, zNDC, 1.0);
 
             // Reproject P_mid into Frame N (Current)
@@ -392,6 +407,18 @@ public class ReprojectionShaderPass {
             vec3 ndcP = clipP.xyz / max(clipP.w, 0.00001);
             vec2 uvP = ndcP.xy * 0.5 + 0.5;
             float expectedDepthP = ndcP.z;
+
+            // Clamp translational parallax relative to pure rotation so corrupted shader depths can never tear across the screen
+            vec2 parallaxN = uvN - uvSkyCurr;
+            float pLenN = length(parallaxN);
+            if (pLenN > 0.045) {
+                uvN = uvSkyCurr + parallaxN * (0.045 / pLenN);
+            }
+            vec2 parallaxP = uvP - uvSkyPrev;
+            float pLenP = length(parallaxP);
+            if (pLenP > 0.045) {
+                uvP = uvSkyPrev + parallaxP * (0.045 / pLenP);
+            }
 
             bool uvInBoundsN = (uvN.x >= 0.0 && uvN.x <= 1.0 && uvN.y >= 0.0 && uvN.y <= 1.0 && clipN.w > 0.0);
             bool uvInBoundsP = (uvP.x >= 0.0 && uvP.x <= 1.0 && uvP.y >= 0.0 && uvP.y <= 1.0 && clipP.w > 0.0);
@@ -415,15 +442,21 @@ public class ReprojectionShaderPass {
             float tauN = max(0.05 * max(expectedDepthN, 0.001), 0.005);
             float tauP = max(0.05 * max(expectedDepthP, 0.001), 0.005);
 
+            bool useSingleTapValidation = (uOpticalFlowQuality <= 1) && (dot(flowResult.xy, flowResult.xy) < 1e-10) && (entityVel.z <= 0.01);
+
             bool validN = false;
             if (uvInBoundsN) {
-                float actualDepthN = sampleDilatedDepth(CurrentDepthSampler, flowUvN, dilationStep);
+                float actualDepthN = useSingleTapValidation
+                        ? sampleNormalizedReverseZ(CurrentDepthSampler, flowUvN, isForwardZ)
+                        : sampleDilatedDepth(CurrentDepthSampler, flowUvN, dilationStep, isForwardZ);
                 validN = abs(actualDepthN - expectedDepthN) <= tauN;
             }
 
             bool validP = false;
             if (uvInBoundsP) {
-                float actualDepthP = sampleDilatedDepth(PreviousDepthSampler, flowUvP, dilationStep);
+                float actualDepthP = useSingleTapValidation
+                        ? sampleNormalizedReverseZ(PreviousDepthSampler, flowUvP, isForwardZ)
+                        : sampleDilatedDepth(PreviousDepthSampler, flowUvP, dilationStep, isForwardZ);
                 validP = abs(actualDepthP - expectedDepthP) <= tauP;
             }
 
@@ -467,8 +500,11 @@ public class ReprojectionShaderPass {
                     fragColor = vec4(prevColor.rgb, 1.0);
                 }
             } else {
-                // Case D (Neither Valid): Fallback to motion-compensated current frame
-                vec4 fallbackColor = texture(CurrentColorSampler, flowUvN);
+                // Case D (Neither Valid): Depth validation rejected uvN and uvP; fall back safely to pure-rotation sky warp / texCoord
+                vec2 safeFallbackUv = (uvSkyCurr.x >= 0.0 && uvSkyCurr.x <= 1.0 && uvSkyCurr.y >= 0.0 && uvSkyCurr.y <= 1.0 && cSkyCurr.w > 0.0)
+                        ? clamp(uvSkyCurr, vec2(0.0005), vec2(0.9995))
+                        : texCoord;
+                vec4 fallbackColor = texture(CurrentColorSampler, safeFallbackUv);
                 if (uDebugLadderMode == 1) {
                     fragColor = vec4(mix(fallbackColor.rgb, vec3(1.0, 0.0, 0.0), 0.7), 1.0); // Tint Red
                 } else {
@@ -509,6 +545,13 @@ public class ReprojectionShaderPass {
         // between Frame N-1 (PrevPostHandSampler) and Frame N (CurrPostHandSampler) using symmetric
         // midpoint trajectory matching over the unoccluded T = 0.5 world background.
         vec4 synthesizeMidpointHand(vec2 uv, vec2 texelSize, float alpha) {
+            // Early-out outside the screen region reachable by the 3D first-person hand / held item
+            vec2 handRegionMin = vec2(0.0, 0.0);
+            vec2 handRegionMax = vec2(1.0, 0.80);
+            if (uv.x < handRegionMin.x || uv.x > handRegionMax.x || uv.y < handRegionMin.y || uv.y > handRegionMax.y) {
+                return vec4(0.0);
+            }
+
             vec4 hCurr0 = sampleHandLayer(CurrPostHandSampler, WorldOnlySampler, uv);
             vec4 hPrev0 = sampleHandLayer(PrevPostHandSampler, PrevWorldOnlySampler, uv);
 
@@ -651,9 +694,59 @@ public class ReprojectionShaderPass {
     private int vaoId = 0;
     private int vboId = 0;
     private int fboId = 0;
+    private final Map<Integer, Integer> fboCache = new HashMap<>();
+    private int cachedFboWidth = 0;
+    private int cachedFboHeight = 0;
+    private boolean entityMaskCleared = false;
     private int colorSamplerId = 0;
     private int depthSamplerId = 0;
     private boolean initialized = false;
+
+    public synchronized void invalidateFboCache() {
+        if (!fboCache.isEmpty()) {
+            try {
+                for (Integer cachedFbo : fboCache.values()) {
+                    if (cachedFbo != null && cachedFbo != 0) {
+                        GL30.glDeleteFramebuffers(cachedFbo);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            fboCache.clear();
+        }
+        cachedFboWidth = 0;
+        cachedFboHeight = 0;
+        entityMaskCleared = false;
+    }
+
+    private void ensureCacheDimensions(int width, int height) {
+        if (width > 0 && height > 0 && (this.cachedFboWidth != width || this.cachedFboHeight != height)) {
+            invalidateFboCache();
+            this.cachedFboWidth = width;
+            this.cachedFboHeight = height;
+        }
+    }
+
+    private int getOrCreateFboForTexture(int targetTexId, int width, int height) {
+        if (targetTexId == 0) return 0;
+        ensureCacheDimensions(width, height);
+        Integer cached = fboCache.get(targetTexId);
+        if (cached != null && cached != 0) {
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, cached);
+            return cached;
+        }
+        int newFbo = GL30.glGenFramebuffers();
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, newFbo);
+        GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, targetTexId, 0);
+        int status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
+        if (status != GL30.GL_FRAMEBUFFER_COMPLETE) {
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0);
+            GL30.glDeleteFramebuffers(newFbo);
+            return 0;
+        }
+        fboCache.put(targetTexId, newFbo);
+        return newFbo;
+    }
 
     // Uniform locations - Reprojection
     private int uCurrentColor = -1;
@@ -675,6 +768,7 @@ public class ReprojectionShaderPass {
     private int uOpticalFlowQuality = -1;
     private int uOpticalFlowRadius = -1;
     private int uEntityVelMaxUV = -1;
+    private int uIsForwardZ = -1;
 
     // Uniform locations - HUD Composite
     private int uHudIntermediate = -1;
@@ -751,6 +845,7 @@ public class ReprojectionShaderPass {
             uOpticalFlowQuality = GL20.glGetUniformLocation(programId, ShaderConstants.UNIFORM_OPTICAL_FLOW_QUALITY);
             uOpticalFlowRadius = GL20.glGetUniformLocation(programId, ShaderConstants.UNIFORM_OPTICAL_FLOW_RADIUS);
             uEntityVelMaxUV = GL20.glGetUniformLocation(programId, ShaderConstants.UNIFORM_ENTITY_VEL_MAX_UV);
+            uIsForwardZ = GL20.glGetUniformLocation(programId, ShaderConstants.UNIFORM_IS_FORWARD_Z);
 
             // Query uniform locations - HUD Composite
             uHudIntermediate = GL20.glGetUniformLocation(hudProgramId, ShaderConstants.UNIFORM_HUD_INTERMEDIATE);
@@ -837,21 +932,21 @@ public class ReprojectionShaderPass {
             if (!initialized) return false;
         }
 
+        boolean hasQuads = velocityQuads != null && !velocityQuads.isEmpty();
+        if (!hasQuads && entityMaskCleared) {
+            return true;
+        }
+
         int maskTexId = getGlTextureId(entityMaskTexture);
         if (maskTexId == 0) return false;
 
-        try (GlStateSnapshot state = GlStateSnapshot.capture()) {
+        try (GlStateSnapshot state = GlStateSnapshot.capture(0)) {
             GL11.glDisable(GL11.GL_DEPTH_TEST);
             GL11.glDisable(GL11.GL_STENCIL_TEST);
             GL11.glDisable(GL11.GL_BLEND);
             GL11.glColorMask(true, true, true, true);
 
-            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fboId);
-            GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, maskTexId, 0);
-
-            int status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
-            if (status != GL30.GL_FRAMEBUFFER_COMPLETE) {
-                GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, 0, 0);
+            if (getOrCreateFboForTexture(maskTexId, width, height) == 0) {
                 return false;
             }
 
@@ -860,7 +955,7 @@ public class ReprojectionShaderPass {
             GL11.glClearColor(0.5f, 0.5f, 0.0f, 0.0f);
             GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
 
-            if (velocityQuads != null && !velocityQuads.isEmpty()) {
+            if (hasQuads) {
                 GL11.glEnable(GL11.GL_SCISSOR_TEST);
                 for (EntityVelocityTracker.EntityVelocityQuad quad : velocityQuads) {
                     int x0 = Math.max(0, Math.min(width, Math.round(quad.minU() * width)));
@@ -876,9 +971,11 @@ public class ReprojectionShaderPass {
                     }
                 }
                 GL11.glDisable(GL11.GL_SCISSOR_TEST);
+                entityMaskCleared = false;
+            } else {
+                entityMaskCleared = true;
             }
 
-            GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, 0, 0);
             return true;
         } catch (Throwable t) {
             LOGGER.error("Error executing ReprojectionShaderPass.renderEntityVelocityMask", t);
@@ -1017,6 +1114,36 @@ public class ReprojectionShaderPass {
             float opticalFlowRadius,
             float entityVelMaxUv
     ) {
+        return render(
+                currentColor, previousColor, currentDepth, previousDepth, entityMask, outputColor,
+                midToPrevMatrix, midToCurrMatrix, midToPrevSkyMatrix, midToCurrSkyMatrix,
+                width, height, blendFactor, depthDilation, debugLadderMode,
+                opticalFlowEnabled, opticalFlowQuality, opticalFlowRadius, entityVelMaxUv, false
+        );
+    }
+
+    public synchronized boolean render(
+            GpuTexture currentColor,
+            GpuTexture previousColor,
+            GpuTexture currentDepth,
+            GpuTexture previousDepth,
+            GpuTexture entityMask,
+            GpuTexture outputColor,
+            Matrix4f midToPrevMatrix,
+            Matrix4f midToCurrMatrix,
+            Matrix4f midToPrevSkyMatrix,
+            Matrix4f midToCurrSkyMatrix,
+            int width,
+            int height,
+            float blendFactor,
+            float depthDilation,
+            boolean debugLadderMode,
+            boolean opticalFlowEnabled,
+            int opticalFlowQuality,
+            float opticalFlowRadius,
+            float entityVelMaxUv,
+            boolean isForwardZ
+    ) {
         if (!initialized) {
             initialize();
             if (!initialized) return false;
@@ -1027,7 +1154,7 @@ public class ReprojectionShaderPass {
 
         GlStateProbe probeBefore = (FrameGenConfig.getInstance() != null && FrameGenConfig.getInstance().isDebugLogGlDrift()) ? GlStateProbe.capture() : null;
 
-        try (GlStateSnapshot state = GlStateSnapshot.capture()) {
+        try (GlStateSnapshot state = GlStateSnapshot.capture(5)) {
             // Establish clean quad pipeline state
             GL11.glDisable(GL11.GL_SCISSOR_TEST);
             GL11.glDisable(GL11.GL_BLEND);
@@ -1036,14 +1163,9 @@ public class ReprojectionShaderPass {
             GL11.glDisable(GL11.GL_STENCIL_TEST);
             GL11.glColorMask(true, true, true, true);
 
-            // Bind destination FBO
-            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fboId);
-            GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, targetTexId, 0);
-
-            int status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
-            if (status != GL30.GL_FRAMEBUFFER_COMPLETE) {
-                GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, 0, 0);
-                LOGGER.warn("Intermediate framebuffer incomplete: 0x{}", Integer.toHexString(status));
+            // Bind cached destination FBO without per-frame glFramebufferTexture2D + glCheckFramebufferStatus stalls
+            if (getOrCreateFboForTexture(targetTexId, width, height) == 0) {
+                LOGGER.warn("Intermediate framebuffer incomplete for texId={}", targetTexId);
                 return false;
             }
 
@@ -1127,11 +1249,14 @@ public class ReprojectionShaderPass {
                 GL20.glUniform1f(uEntityVelMaxUV, entityVelMaxUv);
             }
 
+            if (uIsForwardZ != -1) {
+                GL20.glUniform1i(uIsForwardZ, isForwardZ ? 1 : 0);
+            }
+
             // Draw Fullscreen Quad
             GL30.glBindVertexArray(vaoId);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
 
-            GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, 0, 0);
             return true;
         } catch (Throwable t) {
             LOGGER.error("Error executing ReprojectionShaderPass.render", t);
@@ -1190,7 +1315,12 @@ public class ReprojectionShaderPass {
 
         GlStateProbe probeBefore = (FrameGenConfig.getInstance() != null && FrameGenConfig.getInstance().isDebugLogGlDrift()) ? GlStateProbe.capture() : null;
 
-        try (GlStateSnapshot state = GlStateSnapshot.capture()) {
+        boolean canInterpolateHand = handInterpEnabled
+                && currPostHandTexture != null
+                && prevPostHandTexture != null
+                && prevWorldOnlyTexture != null;
+
+        try (GlStateSnapshot state = GlStateSnapshot.capture(canInterpolateHand ? 6 : 3)) {
             // Establish clean quad pipeline state
             GL11.glDisable(GL11.GL_SCISSOR_TEST);
             GL11.glDisable(GL11.GL_BLEND);
@@ -1199,23 +1329,13 @@ public class ReprojectionShaderPass {
             GL11.glDisable(GL11.GL_STENCIL_TEST);
             GL11.glColorMask(true, true, true, true);
 
-            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fboId);
-            GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, targetTexId, 0);
-
-            int status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
-            if (status != GL30.GL_FRAMEBUFFER_COMPLETE) {
-                GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, 0, 0);
-                LOGGER.warn("HUD composite framebuffer incomplete: 0x{}", Integer.toHexString(status));
+            if (getOrCreateFboForTexture(targetTexId, width, height) == 0) {
+                LOGGER.warn("HUD composite framebuffer incomplete for texId={}", targetTexId);
                 return false;
             }
 
             GL11.glViewport(0, 0, width, height);
             GL20.glUseProgram(hudProgramId);
-
-            boolean canInterpolateHand = handInterpEnabled
-                    && currPostHandTexture != null
-                    && prevPostHandTexture != null
-                    && prevWorldOnlyTexture != null;
 
             bindTexture(GL13.GL_TEXTURE0, intermediateTexture, uHudIntermediate, 0, colorSamplerId);
             bindTexture(GL13.GL_TEXTURE1, mainTextureWithHud, uHudMain, 1, colorSamplerId);
@@ -1240,7 +1360,6 @@ public class ReprojectionShaderPass {
             GL30.glBindVertexArray(vaoId);
             GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
 
-            GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, 0, 0);
             return true;
         } catch (Throwable t) {
             LOGGER.error("Error executing ReprojectionShaderPass.compositeHud", t);
@@ -1270,17 +1389,12 @@ public class ReprojectionShaderPass {
         int targetTexId = getGlTextureId(targetTexture);
         if (targetTexId == 0) return false;
 
-        try (GlStateSnapshot state = GlStateSnapshot.capture()) {
+        try (GlStateSnapshot state = GlStateSnapshot.capture(0)) {
             GL11.glDisable(GL11.GL_SCISSOR_TEST);
             GL11.glDisable(GL11.GL_DEPTH_TEST);
             GL11.glDisable(GL11.GL_STENCIL_TEST);
 
-            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, fboId);
-            GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, targetTexId, 0);
-
-            int status = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
-            if (status != GL30.GL_FRAMEBUFFER_COMPLETE) {
-                GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, 0, 0);
+            if (getOrCreateFboForTexture(targetTexId, width, height) == 0) {
                 return false;
             }
 
@@ -1288,7 +1402,6 @@ public class ReprojectionShaderPass {
             GL11.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
 
-            GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, 0, 0);
             return true;
         } catch (Throwable t) {
             LOGGER.error("Error executing ReprojectionShaderPass.sanitizeAlpha", t);
@@ -1300,7 +1413,7 @@ public class ReprojectionShaderPass {
      * Forces the alpha channel of the default window backbuffer (FBO 0) to 1.0 immediately prior to presentation.
      */
     public synchronized void sanitizeDefaultFramebufferAlpha() {
-        try (GlStateSnapshot state = GlStateSnapshot.capture()) {
+        try (GlStateSnapshot state = GlStateSnapshot.capture(0)) {
             GL11.glDisable(GL11.GL_SCISSOR_TEST);
             GL11.glDisable(GL11.GL_DEPTH_TEST);
             GL11.glDisable(GL11.GL_STENCIL_TEST);
@@ -1380,6 +1493,7 @@ public class ReprojectionShaderPass {
             GL30.glDeleteVertexArrays(vaoId);
             vaoId = 0;
         }
+        invalidateFboCache();
         if (fboId != 0) {
             GL30.glDeleteFramebuffers(fboId);
             fboId = 0;
@@ -1400,11 +1514,15 @@ public class ReprojectionShaderPass {
     }
 
     public static class GlStateSnapshot implements AutoCloseable {
+        private static final ThreadLocal<ByteBuffer> SCRATCH_MASK_BUF = ThreadLocal.withInitial(() -> BufferUtils.createByteBuffer(4));
+
         private final int drawFbo;
         private final int readFbo;
+        private final boolean fullPipeline;
         private final int program;
         private final int vao;
         private final int vbo;
+        private final int numTextureUnits;
         private final int activeTexture;
         private final int[] textureBindings = new int[6];
         private final int[] samplerBindings = new int[6];
@@ -1422,91 +1540,97 @@ public class ReprojectionShaderPass {
         private final boolean srgb;
 
         public static GlStateSnapshot capture() {
-            return new GlStateSnapshot();
+            return new GlStateSnapshot(6);
         }
 
-        private GlStateSnapshot() {
+        public static GlStateSnapshot capture(int numTextureUnits) {
+            return new GlStateSnapshot(Math.max(0, Math.min(6, numTextureUnits)));
+        }
+
+        private GlStateSnapshot(int numTextureUnits) {
+            this.numTextureUnits = numTextureUnits;
+            this.fullPipeline = numTextureUnits > 0;
             this.drawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
             this.readFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
-            this.program = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
-            this.vao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
-            this.vbo = GL11.glGetInteger(GL15.GL_ARRAY_BUFFER_BINDING);
-            this.activeTexture = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
-            GL11.glGetIntegerv(GL11.GL_VIEWPORT, this.viewport);
+            this.scissor = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+            this.depthTest = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
+            this.stencilTest = GL11.glIsEnabled(GL11.GL_STENCIL_TEST);
+
+            ByteBuffer maskBuf = SCRATCH_MASK_BUF.get();
+            maskBuf.clear();
+            GL11.glGetBooleanv(GL11.GL_COLOR_WRITEMASK, maskBuf);
+            this.colorMaskR = maskBuf.get(0) != 0;
+            this.colorMaskG = maskBuf.get(1) != 0;
+            this.colorMaskB = maskBuf.get(2) != 0;
+            this.colorMaskA = maskBuf.get(3) != 0;
+
             GL11.glGetFloatv(GL11.GL_COLOR_CLEAR_VALUE, this.clearColor);
 
-            try (org.lwjgl.system.MemoryStack stack = org.lwjgl.system.MemoryStack.stackPush()) {
-                ByteBuffer maskBuf = stack.malloc(4);
-                GL11.glGetBooleanv(GL11.GL_COLOR_WRITEMASK, maskBuf);
-                this.colorMaskR = maskBuf.get(0) != 0;
-                this.colorMaskG = maskBuf.get(1) != 0;
-                this.colorMaskB = maskBuf.get(2) != 0;
-                this.colorMaskA = maskBuf.get(3) != 0;
-            }
-
-            for (int i = 0; i < 6; i++) {
-                GL13.glActiveTexture(GL13.GL_TEXTURE0 + i);
-                this.textureBindings[i] = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+            if (this.fullPipeline) {
+                this.program = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
+                this.vao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
+                this.vbo = GL11.glGetInteger(GL15.GL_ARRAY_BUFFER_BINDING);
+                this.activeTexture = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+                GL11.glGetIntegerv(GL11.GL_VIEWPORT, this.viewport);
+                for (int i = 0; i < numTextureUnits; i++) {
+                    GL13.glActiveTexture(GL13.GL_TEXTURE0 + i);
+                    this.textureBindings[i] = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+                    try {
+                        this.samplerBindings[i] = GL11.glGetInteger(GL33.GL_SAMPLER_BINDING);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                GL13.glActiveTexture(this.activeTexture);
+                this.blend = GL11.glIsEnabled(GL11.GL_BLEND);
+                this.cullFace = GL11.glIsEnabled(GL11.GL_CULL_FACE);
+                boolean srgbVal = false;
                 try {
-                    this.samplerBindings[i] = GL11.glGetInteger(GL33.GL_SAMPLER_BINDING);
+                    srgbVal = GL11.glIsEnabled(GL30.GL_FRAMEBUFFER_SRGB);
                 } catch (Throwable ignored) {
                 }
+                this.srgb = srgbVal;
+            } else {
+                this.program = 0;
+                this.vao = 0;
+                this.vbo = 0;
+                this.activeTexture = GL13.GL_TEXTURE0;
+                this.blend = false;
+                this.cullFace = false;
+                this.srgb = false;
             }
-            GL13.glActiveTexture(this.activeTexture);
-
-            this.scissor = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
-            this.blend = GL11.glIsEnabled(GL11.GL_BLEND);
-            this.depthTest = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
-            this.cullFace = GL11.glIsEnabled(GL11.GL_CULL_FACE);
-            this.stencilTest = GL11.glIsEnabled(GL11.GL_STENCIL_TEST);
-            boolean srgbVal = false;
-            try {
-                srgbVal = GL11.glIsEnabled(GL30.GL_FRAMEBUFFER_SRGB);
-            } catch (Throwable ignored) {
-            }
-            this.srgb = srgbVal;
         }
 
         @Override
         public void close() {
-            // Restore framebuffer bindings
             GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, this.drawFbo);
             GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, this.readFbo);
-
-            // Restore shader program and buffer/VAO bindings
-            GL20.glUseProgram(this.program);
-            GL30.glBindVertexArray(this.vao);
-            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, this.vbo);
-
-            // Restore per-unit texture and sampler bindings
-            for (int i = 0; i < 6; i++) {
-                GL13.glActiveTexture(GL13.GL_TEXTURE0 + i);
-                GL11.glBindTexture(GL11.GL_TEXTURE_2D, this.textureBindings[i]);
-                try {
-                    GL33.glBindSampler(i, this.samplerBindings[i]);
-                } catch (Throwable ignored) {
-                }
-            }
-            GL13.glActiveTexture(this.activeTexture);
-
-            // Restore viewport, clear color & rasterizer state
-            GL11.glViewport(this.viewport[0], this.viewport[1], this.viewport[2], this.viewport[3]);
             GL11.glClearColor(this.clearColor[0], this.clearColor[1], this.clearColor[2], this.clearColor[3]);
-            GL11.glColorMask(
-                    this.colorMaskR,
-                    this.colorMaskG,
-                    this.colorMaskB,
-                    this.colorMaskA
-            );
+            GL11.glColorMask(this.colorMaskR, this.colorMaskG, this.colorMaskB, this.colorMaskA);
 
             if (this.scissor) GL11.glEnable(GL11.GL_SCISSOR_TEST); else GL11.glDisable(GL11.GL_SCISSOR_TEST);
-            if (this.blend) GL11.glEnable(GL11.GL_BLEND); else GL11.glDisable(GL11.GL_BLEND);
             if (this.depthTest) GL11.glEnable(GL11.GL_DEPTH_TEST); else GL11.glDisable(GL11.GL_DEPTH_TEST);
-            if (this.cullFace) GL11.glEnable(GL11.GL_CULL_FACE); else GL11.glDisable(GL11.GL_CULL_FACE);
             if (this.stencilTest) GL11.glEnable(GL11.GL_STENCIL_TEST); else GL11.glDisable(GL11.GL_STENCIL_TEST);
-            try {
-                if (this.srgb) GL11.glEnable(GL30.GL_FRAMEBUFFER_SRGB); else GL11.glDisable(GL30.GL_FRAMEBUFFER_SRGB);
-            } catch (Throwable ignored) {
+
+            if (this.fullPipeline) {
+                GL20.glUseProgram(this.program);
+                GL30.glBindVertexArray(this.vao);
+                GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, this.vbo);
+                for (int i = 0; i < this.numTextureUnits; i++) {
+                    GL13.glActiveTexture(GL13.GL_TEXTURE0 + i);
+                    GL11.glBindTexture(GL11.GL_TEXTURE_2D, this.textureBindings[i]);
+                    try {
+                        GL33.glBindSampler(i, this.samplerBindings[i]);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                GL13.glActiveTexture(this.activeTexture);
+                GL11.glViewport(this.viewport[0], this.viewport[1], this.viewport[2], this.viewport[3]);
+                if (this.blend) GL11.glEnable(GL11.GL_BLEND); else GL11.glDisable(GL11.GL_BLEND);
+                if (this.cullFace) GL11.glEnable(GL11.GL_CULL_FACE); else GL11.glDisable(GL11.GL_CULL_FACE);
+                try {
+                    if (this.srgb) GL11.glEnable(GL30.GL_FRAMEBUFFER_SRGB); else GL11.glDisable(GL30.GL_FRAMEBUFFER_SRGB);
+                } catch (Throwable ignored) {
+                }
             }
         }
     }

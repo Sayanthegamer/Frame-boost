@@ -1,11 +1,16 @@
 package com.framegen.capture;
 
+import com.framegen.core.FramePacer;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.textures.GpuTexture;
+import com.mojang.renderpearl.backend.opengl.GlTexture;
+import org.lwjgl.opengl.GL;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL43;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -21,6 +26,7 @@ public class FrameCaptureManager {
     private TextureTarget intermediateFrameFBO;
     private TextureTarget hudCompositeFBO;
     private TextureTarget entityMaskFBO;
+    private TextureTarget pendingBaseFBO;
 
     private int width = 0;
     private int height = 0;
@@ -30,6 +36,7 @@ public class FrameCaptureManager {
     private boolean ready = false;
     private volatile boolean capturedThisFrame = false;
     private volatile boolean capturedPostHandThisFrame = false;
+    private volatile boolean pendingBaseFrameReady = false;
 
     public FrameCaptureManager() {
     }
@@ -52,6 +59,7 @@ public class FrameCaptureManager {
             this.ready = true;
             this.hasPreviousFrame = false;
             this.hasPreviousPostHandFrame = false;
+            this.pendingBaseFrameReady = false;
 
             try {
                 if (RenderSystem.isOnRenderThread() && RenderSystem.tryGetDevice() != null) {
@@ -69,6 +77,7 @@ public class FrameCaptureManager {
         destroyBuffers();
         this.hasPreviousFrame = false;
         this.hasPreviousPostHandFrame = false;
+        this.pendingBaseFrameReady = false;
 
         try {
             currentFrameFBO = new TextureTarget("framegen_current", width, height, GpuFormat.RGBA8_UNORM, GpuFormat.D32_FLOAT);
@@ -78,6 +87,7 @@ public class FrameCaptureManager {
             intermediateFrameFBO = new TextureTarget("framegen_intermediate", width, height, GpuFormat.RGBA8_UNORM, null);
             hudCompositeFBO = new TextureTarget("framegen_hud_composite", width, height, GpuFormat.RGBA8_UNORM, null);
             entityMaskFBO = new TextureTarget("framegen_entity_mask", width, height, GpuFormat.RGBA8_UNORM, null);
+            pendingBaseFBO = new TextureTarget("framegen_pending_base", width, height, GpuFormat.RGBA8_UNORM, null);
             if (RenderSystem.isOnRenderThread() && RenderSystem.tryGetDevice() != null && entityMaskFBO.getColorTexture() != null) {
                 CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
                 encoder.clearColorTexture(entityMaskFBO.getColorTexture(), new org.joml.Vector4f(0.5f, 0.5f, 0.0f, 0.0f));
@@ -86,6 +96,35 @@ public class FrameCaptureManager {
         } catch (Throwable t) {
             LOGGER.error("Failed to allocate FrameCaptureManager RenderTargets", t);
         }
+    }
+
+    /**
+     * Performs a direct GPU-to-GPU texture copy via GL43.glCopyImageSubData when OpenGL 4.3 / GL_ARB_copy_image
+     * is available, avoiding mid-frame CommandEncoder.submit() calls that exhaust Renderpearl's 2-slot
+     * MAX_SUBMITS_IN_FLIGHT fence ring. Falls back safely to CommandEncoder.copyTextureToTexture on OpenGL < 4.3.
+     */
+    private boolean fastCopyTexture2D(GpuTexture src, GpuTexture dst, int copyWidth, int copyHeight) {
+        if (src instanceof GlTexture srcGl && dst instanceof GlTexture dstGl) {
+            int srcId = srcGl.glId();
+            int dstId = dstGl.glId();
+            if (srcId != 0 && dstId != 0) {
+                try {
+                    var caps = GL.getCapabilities();
+                    if (caps != null && (caps.OpenGL43 || caps.GL_ARB_copy_image)) {
+                        GL43.glCopyImageSubData(
+                                srcId, GL11.GL_TEXTURE_2D, 0, 0, 0, 0,
+                                dstId, GL11.GL_TEXTURE_2D, 0, 0, 0, 0,
+                                copyWidth, copyHeight, 1
+                        );
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
+        encoder.copyTextureToTexture(src, dst, 0, 0, 0, 0, 0, copyWidth, copyHeight);
+        return true;
     }
 
     public synchronized boolean captureCurrentFrame(RenderTarget sourceTarget) {
@@ -97,28 +136,12 @@ public class FrameCaptureManager {
 
         try {
             if (currentFrameFBO != null && sourceTarget.getColorTexture() != null && currentFrameFBO.getColorTexture() != null) {
-                CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
-                encoder.copyTextureToTexture(
-                        sourceTarget.getColorTexture(),
-                        currentFrameFBO.getColorTexture(),
-                        0,
-                        0, 0,
-                        0, 0,
-                        width, height
-                );
+                fastCopyTexture2D(sourceTarget.getColorTexture(), currentFrameFBO.getColorTexture(), width, height);
 
                 if (sourceTarget.getDepthTexture() != null && currentFrameFBO.getDepthTexture() != null) {
-                    encoder.copyTextureToTexture(
-                            sourceTarget.getDepthTexture(),
-                            currentFrameFBO.getDepthTexture(),
-                            0,
-                            0, 0,
-                            0, 0,
-                            width, height
-                    );
+                    fastCopyTexture2D(sourceTarget.getDepthTexture(), currentFrameFBO.getDepthTexture(), width, height);
                 }
 
-                encoder.submit();
                 this.lastDepthTexture = currentFrameFBO.getDepthTexture();
                 return true;
             }
@@ -141,21 +164,35 @@ public class FrameCaptureManager {
 
         try {
             if (currentPostHandFBO != null && sourceTarget.getColorTexture() != null && currentPostHandFBO.getColorTexture() != null) {
-                CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
-                encoder.copyTextureToTexture(
-                        sourceTarget.getColorTexture(),
-                        currentPostHandFBO.getColorTexture(),
-                        0,
-                        0, 0,
-                        0, 0,
-                        width, height
-                );
-                encoder.submit();
+                fastCopyTexture2D(sourceTarget.getColorTexture(), currentPostHandFBO.getColorTexture(), width, height);
                 this.capturedPostHandThisFrame = true;
                 return true;
             }
         } catch (Throwable t) {
             LOGGER.error("Error capturing post-hand frame texture", t);
+        }
+        return false;
+    }
+
+    /**
+     * Split-Frame Interleaving: snapshots the finished Base frame (3D world + HUD) so FramePacer
+     * can present it at the start of frame N+1 instead of immediately after Interm(N).
+     */
+    public synchronized boolean capturePendingBaseFrame(RenderTarget sourceTarget) {
+        if (sourceTarget == null || sourceTarget.width <= 0 || sourceTarget.height <= 0) {
+            return false;
+        }
+
+        ensureDimensions(sourceTarget.width, sourceTarget.height);
+
+        try {
+            if (pendingBaseFBO != null && sourceTarget.getColorTexture() != null && pendingBaseFBO.getColorTexture() != null) {
+                fastCopyTexture2D(sourceTarget.getColorTexture(), pendingBaseFBO.getColorTexture(), width, height);
+                this.pendingBaseFrameReady = true;
+                return true;
+            }
+        } catch (Throwable t) {
+            LOGGER.error("Error capturing pending base frame texture", t);
         }
         return false;
     }
@@ -168,13 +205,18 @@ public class FrameCaptureManager {
                 previousFrameFBO = currentFrameFBO;
                 currentFrameFBO = temp;
             }
-            // Swap previous and current post-hand buffers
-            if (currentPostHandFBO != null && previousPostHandFBO != null && capturedPostHandThisFrame) {
-                TextureTarget tempHand = previousPostHandFBO;
-                previousPostHandFBO = currentPostHandFBO;
-                currentPostHandFBO = tempHand;
+            // Swap previous and current post-hand buffers, or invalidate history when capture was skipped
+            if (capturedPostHandThisFrame) {
+                if (currentPostHandFBO != null && previousPostHandFBO != null) {
+                    TextureTarget tempHand = previousPostHandFBO;
+                    previousPostHandFBO = currentPostHandFBO;
+                    currentPostHandFBO = tempHand;
+                }
                 hasPreviousPostHandFrame = true;
+            } else {
+                hasPreviousPostHandFrame = false;
             }
+            capturedPostHandThisFrame = false;
             hasPreviousFrame = true;
             frameIndex++;
         }
@@ -206,6 +248,7 @@ public class FrameCaptureManager {
         frameIndex = 0;
         capturedThisFrame = false;
         capturedPostHandThisFrame = false;
+        pendingBaseFrameReady = false;
     }
 
     public synchronized void destroy() {
@@ -215,10 +258,15 @@ public class FrameCaptureManager {
         ready = false;
         hasPreviousFrame = false;
         hasPreviousPostHandFrame = false;
+        pendingBaseFrameReady = false;
         frameIndex = 0;
     }
 
     private void destroyBuffers() {
+        try {
+            FramePacer.getInstance().getShaderPass().invalidateFboCache();
+        } catch (Throwable ignored) {
+        }
         if (currentFrameFBO != null) {
             try { currentFrameFBO.destroyBuffers(); } catch (Throwable ignored) {}
             currentFrameFBO = null;
@@ -247,6 +295,11 @@ public class FrameCaptureManager {
             try { entityMaskFBO.destroyBuffers(); } catch (Throwable ignored) {}
             entityMaskFBO = null;
         }
+        if (pendingBaseFBO != null) {
+            try { pendingBaseFBO.destroyBuffers(); } catch (Throwable ignored) {}
+            pendingBaseFBO = null;
+        }
+        pendingBaseFrameReady = false;
     }
 
     public int getWidth() {
@@ -295,6 +348,18 @@ public class FrameCaptureManager {
 
     public TextureTarget getEntityMaskFBO() {
         return entityMaskFBO;
+    }
+
+    public TextureTarget getPendingBaseFBO() {
+        return pendingBaseFBO;
+    }
+
+    public boolean isPendingBaseFrameReady() {
+        return pendingBaseFrameReady;
+    }
+
+    public void setPendingBaseFrameReady(boolean pendingBaseFrameReady) {
+        this.pendingBaseFrameReady = pendingBaseFrameReady;
     }
 
     public GpuTexture getLastDepthTexture() {

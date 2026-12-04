@@ -261,4 +261,44 @@ class CameraMatrixTrackerTest {
         assertThat(tracker.getMidToPrevMatrix()).isEqualTo(new Matrix4f().identity());
         assertThat(tracker.getMidToCurrMatrix()).isEqualTo(new Matrix4f().identity());
     }
+
+    @Test
+    void testForwardZVsReverseZProjectionDetection() {
+        // Standard Forward-Z perspective matrix has negative m32
+        assertThat(CameraMatrixTracker.isForwardZProjection(proj)).isTrue();
+
+        // Blaze3D Reverse-Z (GL_ZERO_TO_ONE, near=0.05) has positive m32
+        Matrix4f revZ = new Matrix4f().zero();
+        revZ.m00(1.0f);
+        revZ.m11(1.0f);
+        revZ.m22(0.0f);
+        revZ.m32(0.05f);
+        revZ.m23(-1.0f);
+        assertThat(CameraMatrixTracker.isForwardZProjection(revZ)).isFalse();
+    }
+
+    @Test
+    void testHighFpsMousePollingSpikeDoesNotFalselyGateWhileSustainedFastSpinDoes() {
+        Matrix4f view0 = new Matrix4f().lookAt(0, 0, 0, 0, 0, -1, 0, 1, 0);
+        tracker.updateMatrices(view0, proj, 0.0, 0.0, 0.0, 0.004); // 250 FPS
+
+        // Frame 1: quiet 4ms frame
+        tracker.updateMatrices(view0, proj, 0.0, 0.0, 0.0, 0.004);
+        assertThat(tracker.isVelocityGated(720.0f, 50.0f, 15.0f, 50.0f)).isFalse();
+
+        // Frame 2: single 3.5-degree mouse poll lands inside a 4ms frame (instantaneous 875 deg/s > 720)
+        float rad3_5 = (float) Math.toRadians(3.5);
+        Matrix4f viewSpike = new Matrix4f().lookAt(0, 0, 0, (float) Math.sin(rad3_5), 0, -(float) Math.cos(rad3_5), 0, 1, 0);
+        tracker.updateMatrices(viewSpike, proj, 0.0, 0.0, 0.0, 0.004);
+        assertThat(tracker.isVelocityGated(720.0f, 50.0f, 15.0f, 50.0f)).isFalse();
+
+        // Sustained fast rotation (>900 deg/s across several consecutive 4ms frames) MUST still gate
+        double angle = rad3_5;
+        for (int i = 0; i < 6; i++) {
+            angle += Math.toRadians(4.0);
+            Matrix4f viewFast = new Matrix4f().lookAt(0, 0, 0, (float) Math.sin(angle), 0, -(float) Math.cos(angle), 0, 1, 0);
+            tracker.updateMatrices(viewFast, proj, 0.0, 0.0, 0.0, 0.004);
+        }
+        assertThat(tracker.isVelocityGated(720.0f, 50.0f, 15.0f, 50.0f)).isTrue();
+    }
 }

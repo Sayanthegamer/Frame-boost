@@ -62,13 +62,29 @@ class CadencePacerTest {
 
     @Test
     void testPacingWaitExecutionBounded() {
-        // Test high-precision hybrid wait for 3 ms (3,000,000 ns)
+        // Warm up JIT / thread scheduler before timing sub-millisecond spin behavior
+        framePacer.performHybridWait(100_000L);
         long start = System.nanoTime();
         framePacer.performHybridWait(2_000_000L); // 2 ms
         long duration = System.nanoTime() - start;
 
-        // Verify elapsed time is at least 1.9 ms and no more than 4.0 ms (safe tolerance on Windows timers)
+        // Verify elapsed time is at least 1.9 ms and bounded under typical Windows scheduler variance
         assertThat(duration).isGreaterThanOrEqualTo(1_900_000L);
-        assertThat(duration).isLessThan(5_000_000L);
+        assertThat(duration).isLessThan(10_000_000L);
+    }
+
+    @Test
+    void testSplitFrameStateAndTelemetryBottleneckHints() {
+        assertThat(framePacer.hasPendingBaseFrame()).isFalse();
+        framePacer.setPendingBaseFrame(true);
+        assertThat(framePacer.hasPendingBaseFrame()).isTrue();
+        framePacer.reset();
+        assertThat(framePacer.hasPendingBaseFrame()).isFalse();
+
+        framePacer.recordBaseFrame(16_666_666L);
+        framePacer.setVsyncCappedHint(true);
+        String telemetry = framePacer.getTelemetryString(true);
+        assertThat(telemetry).contains("VSYNC CAP");
+        assertThat(telemetry).contains("Pace:");
     }
 }

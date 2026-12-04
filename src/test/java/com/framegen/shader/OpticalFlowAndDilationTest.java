@@ -181,6 +181,8 @@ class OpticalFlowAndDilationTest {
             assertThat(content).contains("uniform int uOpticalFlowQuality;");
             assertThat(content).contains("uniform float uOpticalFlowRadius;");
             assertThat(content).contains("uniform float uEntityVelMaxUV;");
+            assertThat(content).contains("uniform int uIsForwardZ;");
+            assertThat(content).doesNotContain("detectForwardZDepth");
             assertThat(content).contains("sampleDilatedDepth");
             assertThat(content).contains("sampleEntityVelocity");
             assertThat(content).contains("computeSymmetricFlowOffset");

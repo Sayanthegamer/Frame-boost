@@ -162,6 +162,7 @@ class HudCompositeShaderTest {
             assertThat(content).contains("synthesizeMidpointHand");
             assertThat(content).contains("vRatio");
             assertThat(content).contains("smoothstep");
+            assertThat(content).contains("vec2 handRegionMin");
         }
     }
 

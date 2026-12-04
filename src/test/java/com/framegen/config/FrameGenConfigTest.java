@@ -33,6 +33,9 @@ class FrameGenConfigTest {
         assertThat(config.isDebugLadderTintEnabled()).isFalse();
         assertThat(config.isDebugLogGlDrift()).isFalse();
         assertThat(config.isCadencePacingEnabled()).isFalse();
+        assertThat(config.isSplitFrameInterleavingEnabled()).isTrue();
+        assertThat(config.getPacingMode()).isEqualTo(1);
+        assertThat(config.getPacingModeLabel()).isEqualTo("SPLIT");
     }
 
     @Test
@@ -46,6 +49,30 @@ class FrameGenConfigTest {
         newState = config.toggleEnabled();
         assertThat(newState).isTrue();
         assertThat(config.isEnabled()).isTrue();
+    }
+
+    @Test
+    void testToggleCadencePacing() {
+        FrameGenConfig config = new FrameGenConfig();
+        // Default: SPLIT (1) -> UNPACED (0) -> SLEEP (2) -> SPLIT (1)
+        assertThat(config.getPacingMode()).isEqualTo(1);
+        assertThat(config.isSplitFrameInterleavingEnabled()).isTrue();
+        assertThat(config.isCadencePacingEnabled()).isFalse();
+
+        assertThat(config.cyclePacingMode()).isEqualTo(0);
+        assertThat(config.getPacingModeLabel()).isEqualTo("UNPACED");
+        assertThat(config.isSplitFrameInterleavingEnabled()).isFalse();
+        assertThat(config.isCadencePacingEnabled()).isFalse();
+
+        assertThat(config.cyclePacingMode()).isEqualTo(2);
+        assertThat(config.getPacingModeLabel()).isEqualTo("SLEEP");
+        assertThat(config.isSplitFrameInterleavingEnabled()).isFalse();
+        assertThat(config.isCadencePacingEnabled()).isTrue();
+
+        assertThat(config.cyclePacingMode()).isEqualTo(1);
+        assertThat(config.getPacingModeLabel()).isEqualTo("SPLIT");
+        assertThat(config.isSplitFrameInterleavingEnabled()).isTrue();
+        assertThat(config.isCadencePacingEnabled()).isFalse();
     }
 
     @Test
@@ -172,6 +199,54 @@ class FrameGenConfigTest {
         FrameGenConfig loaded = FrameGenConfig.load(configFile);
         assertThat(loaded).isNotNull();
         assertThat(loaded.isEnabled()).isTrue();
+        assertThat(loaded.getConfigSchemaVersion()).isEqualTo(3);
+        assertThat(loaded.isSplitFrameInterleavingEnabled()).isTrue();
+        assertThat(loaded.isCadencePacingEnabled()).isFalse();
         assertThat(Files.exists(configFile)).isTrue();
+    }
+
+    @Test
+    void testLegacyConfigMigration(@TempDir Path tempDir) throws IOException {
+        Path configFile = tempDir.resolve("framegen_legacy.json");
+        String legacyJson = """
+            {
+              "configSchemaVersion": 2,
+              "enabled": true,
+              "cadencePacingEnabled": true
+            }
+            """;
+        Files.writeString(configFile, legacyJson);
+
+        FrameGenConfig loaded = FrameGenConfig.load(configFile);
+        assertThat(loaded.getConfigSchemaVersion()).isEqualTo(3);
+        assertThat(loaded.isSplitFrameInterleavingEnabled()).isTrue();
+        assertThat(loaded.isCadencePacingEnabled()).isFalse();
+
+        String upgradedJson = Files.readString(configFile);
+        assertThat(upgradedJson).contains("\"configSchemaVersion\": 3");
+        assertThat(upgradedJson).contains("\"splitFrameInterleavingEnabled\": true");
+        assertThat(upgradedJson).contains("\"cadencePacingEnabled\": false");
+    }
+
+    @Test
+    void testLegacyConfigMigrationWhenVersionOmitted(@TempDir Path tempDir) throws IOException {
+        Path configFile = tempDir.resolve("framegen_no_version.json");
+        String legacyJson = """
+            {
+              "enabled": true,
+              "cadencePacingEnabled": false
+            }
+            """;
+        Files.writeString(configFile, legacyJson);
+
+        FrameGenConfig loaded = FrameGenConfig.load(configFile);
+        assertThat(loaded.getConfigSchemaVersion()).isEqualTo(3);
+        assertThat(loaded.isSplitFrameInterleavingEnabled()).isTrue();
+        assertThat(loaded.isCadencePacingEnabled()).isFalse();
+
+        String upgradedJson = Files.readString(configFile);
+        assertThat(upgradedJson).contains("\"configSchemaVersion\": 3");
+        assertThat(upgradedJson).contains("\"splitFrameInterleavingEnabled\": true");
+        assertThat(upgradedJson).contains("\"cadencePacingEnabled\": false");
     }
 }

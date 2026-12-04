@@ -21,19 +21,25 @@ uniform int uOpticalFlowEnabled;
 uniform int uOpticalFlowQuality;
 uniform float uOpticalFlowRadius;
 uniform float uEntityVelMaxUV;
+uniform int uIsForwardZ;
+
+float sampleNormalizedReverseZ(sampler2D depthTex, vec2 uv, bool isForwardZ) {
+    float rawD = texture(depthTex, uv).r;
+    return isForwardZ ? clamp(1.0 - rawD, 0.0, 1.0) : rawD;
+}
 
 // Phase 1: Reverse-Z Foreground Depth Dilation (5-tap cross kernel for high GPU cache efficiency)
-// In Blaze3D glClipControl(GL_ZERO_TO_ONE) Reverse-Z, 1.0 = near plane, 0.0 = far sky plane.
+// In normalized Reverse-Z, 1.0 = near plane, 0.0 = far sky plane.
 // Taking the maximum depth locks onto the foreground silhouette edge without heavy 9-tap bandwidth stalls.
-float sampleDilatedDepth(sampler2D depthTex, vec2 uv, vec2 dilationStep) {
-    float centerDepth = texture(depthTex, uv).r;
+float sampleDilatedDepth(sampler2D depthTex, vec2 uv, vec2 dilationStep, bool isForwardZ) {
+    float centerDepth = sampleNormalizedReverseZ(depthTex, uv, isForwardZ);
     if (DepthDilationRadius <= 0.001) {
         return centerDepth;
     }
-    float dN = texture(depthTex, clamp(uv + vec2(0.0, dilationStep.y), vec2(0.0005), vec2(0.9995))).r;
-    float dS = texture(depthTex, clamp(uv - vec2(0.0, dilationStep.y), vec2(0.0005), vec2(0.9995))).r;
-    float dE = texture(depthTex, clamp(uv + vec2(dilationStep.x, 0.0), vec2(0.0005), vec2(0.9995))).r;
-    float dW = texture(depthTex, clamp(uv - vec2(dilationStep.x, 0.0), vec2(0.0005), vec2(0.9995))).r;
+    float dN = sampleNormalizedReverseZ(depthTex, clamp(uv + vec2(0.0, dilationStep.y), vec2(0.0005), vec2(0.9995)), isForwardZ);
+    float dS = sampleNormalizedReverseZ(depthTex, clamp(uv - vec2(0.0, dilationStep.y), vec2(0.0005), vec2(0.9995)), isForwardZ);
+    float dE = sampleNormalizedReverseZ(depthTex, clamp(uv + vec2(dilationStep.x, 0.0), vec2(0.0005), vec2(0.9995)), isForwardZ);
+    float dW = sampleNormalizedReverseZ(depthTex, clamp(uv - vec2(dilationStep.x, 0.0), vec2(0.0005), vec2(0.9995)), isForwardZ);
     return max(centerDepth, max(max(dN, dS), max(dE, dW)));
 }
 
@@ -125,6 +131,9 @@ vec3 computeSymmetricFlowOffset(
         vec3 cN = texture(CurrentColorSampler, candUvN).rgb;
         vec3 cP = texture(PreviousColorSampler, candUvP).rgb;
         float rawCost = computePhotometricCost(cN, cP);
+        if (rawCost + 0.012 - 0.25 >= bestScore) {
+            continue;
+        }
 
         vec3 cPrevAtN = texture(PreviousColorSampler, candUvN).rgb;
         vec3 cCurrAtP = texture(CurrentColorSampler, candUvP).rgb;
@@ -163,6 +172,9 @@ vec3 computeSymmetricFlowOffset(
             vec3 cN = texture(CurrentColorSampler, candUvN).rgb;
             vec3 cP = texture(PreviousColorSampler, candUvP).rgb;
             float rawCost = computePhotometricCost(cN, cP);
+            if (rawCost + 0.012 - 0.25 >= bestScore) {
+                continue;
+            }
 
             vec3 cPrevAtN = texture(PreviousColorSampler, candUvN).rgb;
             vec3 cCurrAtP = texture(CurrentColorSampler, candUvP).rgb;
@@ -193,6 +205,9 @@ vec3 computeSymmetricFlowOffset(
             vec3 cN = texture(CurrentColorSampler, candUvN).rgb;
             vec3 cP = texture(PreviousColorSampler, candUvP).rgb;
             float rawCost = computePhotometricCost(cN, cP);
+            if (rawCost + 0.012 - 0.25 >= bestScore) {
+                continue;
+            }
 
             vec3 cPrevAtN = texture(PreviousColorSampler, candUvN).rgb;
             vec3 cCurrAtP = texture(CurrentColorSampler, candUvP).rgb;
@@ -262,53 +277,51 @@ void main() {
     vec2 safeScreen = max(ScreenSize, vec2(1.0));
     vec2 texelSize = 1.0 / safeScreen;
     vec2 dilationStep = texelSize * max(DepthDilationRadius, 0.0);
+    bool isForwardZ = (uIsForwardZ != 0);
+
+    // Pure rotation sky warping coordinates at far plane z = 0.0 (also used to bound translational parallax)
+    vec4 skyPoint = vec4(texCoord * 2.0 - 1.0, 0.0, 1.0);
+    vec4 cSkyCurr = MidToCurrSkyMatrix * skyPoint;
+    vec4 cSkyPrev = MidToPrevSkyMatrix * skyPoint;
+    vec2 uvSkyCurr = (cSkyCurr.xy / max(cSkyCurr.w, 0.00001)) * 0.5 + 0.5;
+    vec2 uvSkyPrev = (cSkyPrev.xy / max(cSkyPrev.w, 0.00001)) * 0.5 + 0.5;
 
     // 1. Initial 5-tap Reverse-Z dilated depth seeds from both frames at current midpoint screen coordinate
-    float dN = sampleDilatedDepth(CurrentDepthSampler, texCoord, dilationStep);
-    float dP = sampleDilatedDepth(PreviousDepthSampler, texCoord, dilationStep);
+    float dN = sampleDilatedDepth(CurrentDepthSampler, texCoord, dilationStep, isForwardZ);
+    float dP = sampleDilatedDepth(PreviousDepthSampler, texCoord, dilationStep, isForwardZ);
 
     // Iterative refinement pass 1 & 2 for Frame N candidate (single-tap inside loop to preserve GPU memory bandwidth)
-    // In Blaze3D with glClipControl(GL_ZERO_TO_ONE), zNDC == depth in [0, 1]
     for (int i = 0; i < 2; ++i) {
-        float zN = dN;
+        float zN = min(dN, 0.25);
         vec4 pN = vec4(texCoord * 2.0 - 1.0, zN, 1.0);
         vec4 cN = MidToCurrMatrix * pN;
         if (cN.w > 0.0) {
             vec2 uvN = (cN.xy / max(cN.w, 0.00001)) * 0.5 + 0.5;
             if (uvN.x >= 0.0 && uvN.x <= 1.0 && uvN.y >= 0.0 && uvN.y <= 1.0) {
-                dN = texture(CurrentDepthSampler, uvN).r;
+                dN = sampleNormalizedReverseZ(CurrentDepthSampler, uvN, isForwardZ);
             }
         }
     }
 
     // Iterative refinement pass 1 & 2 for Frame N-1 candidate
     for (int i = 0; i < 2; ++i) {
-        float zP = dP;
+        float zP = min(dP, 0.25);
         vec4 pP = vec4(texCoord * 2.0 - 1.0, zP, 1.0);
         vec4 cP = MidToPrevMatrix * pP;
         if (cP.w > 0.0) {
             vec2 uvP = (cP.xy / max(cP.w, 0.00001)) * 0.5 + 0.5;
             if (uvP.x >= 0.0 && uvP.x <= 1.0 && uvP.y >= 0.0 && uvP.y <= 1.0) {
-                dP = texture(PreviousDepthSampler, uvP).r;
+                dP = sampleNormalizedReverseZ(PreviousDepthSampler, uvP, isForwardZ);
             }
         }
     }
 
     // Arbitrate Single Midpoint Surface:
-    // In Reverse-Z, larger depth is nearer surface: dMid = max(dN, dP)
+    // In normalized Reverse-Z, larger depth is nearer surface: dMid = max(dN, dP)
     float dMid = max(dN, dP);
 
     // Sky Decision: Sky (dMid <= 0.0001) is evaluated strictly after refinement
-    // In GL_ZERO_TO_ONE Reverse-Z, far sky plane is z = 0.0
     if (dMid <= 0.0001) {
-        // Pure rotation sky warping at far plane z = 0.0
-        vec4 skyPoint = vec4(texCoord * 2.0 - 1.0, 0.0, 1.0);
-        vec4 cSkyCurr = MidToCurrSkyMatrix * skyPoint;
-        vec4 cSkyPrev = MidToPrevSkyMatrix * skyPoint;
-
-        vec2 uvSkyCurr = (cSkyCurr.xy / max(cSkyCurr.w, 0.00001)) * 0.5 + 0.5;
-        vec2 uvSkyPrev = (cSkyPrev.xy / max(cSkyPrev.w, 0.00001)) * 0.5 + 0.5;
-
         bool skyCurrValid = (uvSkyCurr.x >= 0.0 && uvSkyCurr.x <= 1.0 && uvSkyCurr.y >= 0.0 && uvSkyCurr.y <= 1.0 && cSkyCurr.w > 0.0);
         bool skyPrevValid = (uvSkyPrev.x >= 0.0 && uvSkyPrev.x <= 1.0 && uvSkyPrev.y >= 0.0 && uvSkyPrev.y <= 1.0 && cSkyPrev.w > 0.0);
 
@@ -334,8 +347,8 @@ void main() {
     }
 
     // 2. Validate BOTH Sources against single mid-surface point P_mid
-    // In GL_ZERO_TO_ONE, zNDC == dMid
-    float zNDC = dMid;
+    // Cap world zNDC at 0.25 (0.20m minimum world geometry distance) so near-plane shader depth artifacts never explode parallax
+    float zNDC = min(dMid, 0.25);
     vec4 pMid = vec4(texCoord * 2.0 - 1.0, zNDC, 1.0);
 
     // Reproject P_mid into Frame N (Current)
@@ -349,6 +362,18 @@ void main() {
     vec3 ndcP = clipP.xyz / max(clipP.w, 0.00001);
     vec2 uvP = ndcP.xy * 0.5 + 0.5;
     float expectedDepthP = ndcP.z;
+
+    // Clamp translational parallax relative to pure rotation so corrupted shader depths can never tear across the screen
+    vec2 parallaxN = uvN - uvSkyCurr;
+    float pLenN = length(parallaxN);
+    if (pLenN > 0.045) {
+        uvN = uvSkyCurr + parallaxN * (0.045 / pLenN);
+    }
+    vec2 parallaxP = uvP - uvSkyPrev;
+    float pLenP = length(parallaxP);
+    if (pLenP > 0.045) {
+        uvP = uvSkyPrev + parallaxP * (0.045 / pLenP);
+    }
 
     bool uvInBoundsN = (uvN.x >= 0.0 && uvN.x <= 1.0 && uvN.y >= 0.0 && uvN.y <= 1.0 && clipN.w > 0.0);
     bool uvInBoundsP = (uvP.x >= 0.0 && uvP.x <= 1.0 && uvP.y >= 0.0 && uvP.y <= 1.0 && clipP.w > 0.0);
@@ -372,15 +397,21 @@ void main() {
     float tauN = max(0.05 * max(expectedDepthN, 0.001), 0.005);
     float tauP = max(0.05 * max(expectedDepthP, 0.001), 0.005);
 
+    bool useSingleTapValidation = (uOpticalFlowQuality <= 1) && (dot(flowResult.xy, flowResult.xy) < 1e-10) && (entityVel.z <= 0.01);
+
     bool validN = false;
     if (uvInBoundsN) {
-        float actualDepthN = sampleDilatedDepth(CurrentDepthSampler, flowUvN, dilationStep);
+        float actualDepthN = useSingleTapValidation
+                ? sampleNormalizedReverseZ(CurrentDepthSampler, flowUvN, isForwardZ)
+                : sampleDilatedDepth(CurrentDepthSampler, flowUvN, dilationStep, isForwardZ);
         validN = abs(actualDepthN - expectedDepthN) <= tauN;
     }
 
     bool validP = false;
     if (uvInBoundsP) {
-        float actualDepthP = sampleDilatedDepth(PreviousDepthSampler, flowUvP, dilationStep);
+        float actualDepthP = useSingleTapValidation
+                ? sampleNormalizedReverseZ(PreviousDepthSampler, flowUvP, isForwardZ)
+                : sampleDilatedDepth(PreviousDepthSampler, flowUvP, dilationStep, isForwardZ);
         validP = abs(actualDepthP - expectedDepthP) <= tauP;
     }
 
@@ -424,8 +455,11 @@ void main() {
             fragColor = vec4(prevColor.rgb, 1.0);
         }
     } else {
-        // Case D (Neither Valid): Fallback to motion-compensated current frame
-        vec4 fallbackColor = texture(CurrentColorSampler, flowUvN);
+        // Case D (Neither Valid): Depth validation rejected uvN and uvP; fall back safely to pure-rotation sky warp / texCoord
+        vec2 safeFallbackUv = (uvSkyCurr.x >= 0.0 && uvSkyCurr.x <= 1.0 && uvSkyCurr.y >= 0.0 && uvSkyCurr.y <= 1.0 && cSkyCurr.w > 0.0)
+                ? clamp(uvSkyCurr, vec2(0.0005), vec2(0.9995))
+                : texCoord;
+        vec4 fallbackColor = texture(CurrentColorSampler, safeFallbackUv);
         if (uDebugLadderMode == 1) {
             fragColor = vec4(mix(fallbackColor.rgb, vec3(1.0, 0.0, 0.0), 0.7), 1.0); // Tint Red
         } else {

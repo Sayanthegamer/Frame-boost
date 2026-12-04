@@ -9,6 +9,7 @@ import net.minecraft.network.chat.Component;
 public class KeybindingHandler {
     private static KeyMapping toggleFrameGenKey;
     private static KeyMapping cycleFlowPresetKey;
+    private static KeyMapping toggleCadencePacingKey;
 
     public static void register() {
         toggleFrameGenKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
@@ -22,6 +23,13 @@ public class KeybindingHandler {
                 "key.framegen.flow_preset",
                 InputConstants.Type.KEYBOARD,
                 InputConstants.KEY_F9,
+                KeyMapping.Category.MISC
+        ));
+
+        toggleCadencePacingKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.framegen.cadence_pacing",
+                InputConstants.Type.KEYBOARD,
+                InputConstants.KEY_F10,
                 KeyMapping.Category.MISC
         ));
 
@@ -45,11 +53,27 @@ public class KeybindingHandler {
 
                 if (client.player != null) {
                     String modeText = switch (mode) {
-                        case 1 -> "§aPERFORMANCE (4-Tap Fast MX330 Mode)§r";
+                        case 1 -> "§aPERFORMANCE (4-Tap Fast Mode)§r";
                         case 2 -> "§bQUALITY (12-Tap Ultra Flow Mode)§r";
                         default -> "§eOFF (Camera + Entity MV Only)§r";
                     };
                     Component message = Component.literal("§6[FrameGen]§r Optical Flow Preset: " + modeText);
+                    client.player.sendOverlayMessage(message);
+                }
+            }
+
+            while (toggleCadencePacingKey.consumeClick()) {
+                FrameGenConfig config = FrameGenConfig.getInstance();
+                int pacingMode = config.cyclePacingMode();
+                config.save();
+
+                if (client.player != null) {
+                    String modeText = switch (pacingMode) {
+                        case 1 -> "§aSPLIT-FRAME (Zero-Sleep Interleaved)§r";
+                        case 2 -> "§eSLEEP PACED (Legacy Half-Step Wait)§r";
+                        default -> "§bUNPACED (Immediate Dual Swap)§r";
+                    };
+                    Component message = Component.literal("§6[FrameGen]§r Presentation Pacing: " + modeText);
                     client.player.sendOverlayMessage(message);
                 }
             }
@@ -62,5 +86,9 @@ public class KeybindingHandler {
 
     public static KeyMapping getCycleFlowPresetKey() {
         return cycleFlowPresetKey;
+    }
+
+    public static KeyMapping getToggleCadencePacingKey() {
+        return toggleCadencePacingKey;
     }
 }

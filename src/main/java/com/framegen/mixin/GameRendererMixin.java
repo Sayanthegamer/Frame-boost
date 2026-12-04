@@ -19,6 +19,7 @@ import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -27,6 +28,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class GameRendererMixin {
     private static final Logger LOGGER = LoggerFactory.getLogger("FrameGenCalibration");
     private static long framegen$calibrationCounter = 0;
+
+    @Unique
+    private long framegen$lastMatrixUpdateNanoTime = 0L;
 
     @Shadow @Final private Minecraft minecraft;
     @Shadow @Final private GameRenderState gameRenderState;
@@ -40,11 +44,16 @@ public abstract class GameRendererMixin {
             )
     )
     private void framegen$onBeforeClearDepth(CallbackInfo ci) {
-        if (this.mainRenderTarget != null) {
-            // Sanitize mainRenderTarget alpha to 1.0 immediately after 3D world & fog rendering
-            // so unrendered horizon/sky fog (cleared with alpha=0.0) never bleeds desktop wallpaper
-            // or propagates transparent alpha into Menu Background Blur / post-processing passes.
+        if (this.mainRenderTarget != null && this.minecraft != null && this.minecraft.gui != null && this.minecraft.gui.screen() != null) {
+            // When a GUI screen is open (Menu Background Blur active, FrameGen paused),
+            // sanitize mainRenderTarget alpha to 1.0 using the cached FBO so unrendered horizon/sky fog
+            // never propagates transparent alpha into Menu Background Blur passes.
             FramePacer.getInstance().sanitizeRenderTargetAlpha(this.mainRenderTarget);
+        }
+
+        if (this.minecraft != null && FramePacer.getInstance().hasPendingBaseFrame()) {
+            // Split-Frame Interleaving: flush Base(N-1) after World(N) finishes and before capturing Frame N.
+            FramePacer.getInstance().presentPendingBaseFrame(this.minecraft.windowSurface(), true);
         }
 
         if (this.mainRenderTarget != null && this.gameRenderState != null && this.gameRenderState.levelRenderState != null) {
@@ -55,6 +64,7 @@ public abstract class GameRendererMixin {
                 captureManager.setCapturedPostHandThisFrame(false);
 
                 if (!config.isEnabled()) {
+                    this.framegen$lastMatrixUpdateNanoTime = 0L;
                     captureManager.reset();
                     CameraMatrixTracker.getInstance().reset();
                     EntityVelocityTracker.getInstance().reset();
@@ -66,11 +76,23 @@ public abstract class GameRendererMixin {
                 Matrix4f viewMatrix = new Matrix4f(cameraState.viewRotationMatrix);
                 Matrix4f projMatrix = new Matrix4f(cameraState.projectionMatrix);
 
-                DeltaTracker deltaTracker = this.minecraft != null ? this.minecraft.getDeltaTracker() : null;
-                float deltaSeconds = deltaTracker != null ? Math.max(0.0001f, deltaTracker.getRealtimeDeltaTicks() / 20.0f) : (1.0f / 60.0f);
+                // Measure true high-precision nanosecond frame delta instead of integer-millisecond quantized
+                // DeltaTracker.getRealtimeDeltaTicks() (which returns 0.0f on sub-ms / high-FPS GPUs like RTX 5070 Ti
+                // and previously hit the 0.0001f floor, amplifying angular velocity by 20x-100x and falsely gating synthesis).
+                long nowNs = System.nanoTime();
+                double deltaSeconds;
+                if (this.framegen$lastMatrixUpdateNanoTime > 0L) {
+                    long elapsedNs = nowNs - this.framegen$lastMatrixUpdateNanoTime;
+                    deltaSeconds = Math.max(0.0005, Math.min(0.25, elapsedNs / 1_000_000_000.0));
+                } else {
+                    deltaSeconds = 1.0 / 60.0;
+                }
+                this.framegen$lastMatrixUpdateNanoTime = nowNs;
+
                 CameraMatrixTracker.getInstance().updateMatrices(viewMatrix, projMatrix, pos.x, pos.y, pos.z, deltaSeconds);
 
                 // Phase 2: Harvest dynamic entity poses using true sub-tick partialTick (getGameTimeDeltaPartialTick(false))
+                DeltaTracker deltaTracker = this.minecraft != null ? this.minecraft.getDeltaTracker() : null;
                 if (config.isEntityMotionVectorsEnabled() && this.minecraft != null) {
                     float partialTick = deltaTracker != null ? Math.max(0.0f, Math.min(1.0f, deltaTracker.getGameTimeDeltaPartialTick(false))) : 1.0f;
                     EntitySceneExtractor.extractEntities(this.minecraft, partialTick, EntityVelocityTracker.getInstance());
@@ -109,10 +131,17 @@ public abstract class GameRendererMixin {
     )
     private void framegen$onAfterRender3dHud(CallbackInfo ci) {
         if (this.mainRenderTarget != null) {
-            FramePacer.getInstance().sanitizeRenderTargetAlpha(this.mainRenderTarget);
             FrameGenConfig config = FrameGenConfig.getInstance();
             FrameCaptureManager captureManager = FrameCaptureManager.getInstance();
-            if (config.isEnabled() && captureManager.isCapturedThisFrame()) {
+            // Capture post-hand buffer only when 3D viewmodel interpolation + optical flow are active AND preset allows it
+            // (PERF skips the 24-tap hand search + extra full-screen texture copy unless viewmodelInterpInPerfMode is set).
+            boolean allowHandInPreset = config.getOpticalFlowQualityMode() >= 2 || config.isViewmodelInterpInPerfMode();
+            if (config.isEnabled()
+                    && config.isViewmodelMotionInterpolationEnabled()
+                    && config.isOpticalFlowEnabled()
+                    && allowHandInPreset
+                    && captureManager.isCapturedThisFrame()
+                    && !FramePacer.getInstance().isLastFrameGated()) {
                 captureManager.capturePostHandFrame(this.mainRenderTarget);
             }
         }

@@ -20,6 +20,7 @@ public final class ShaderConstants {
     public static final String UNIFORM_OPTICAL_FLOW_QUALITY = "uOpticalFlowQuality";
     public static final String UNIFORM_OPTICAL_FLOW_RADIUS = "uOpticalFlowRadius";
     public static final String UNIFORM_ENTITY_VEL_MAX_UV = "uEntityVelMaxUV";
+    public static final String UNIFORM_IS_FORWARD_Z = "uIsForwardZ";
 
     public static final String UNIFORM_HUD_INTERMEDIATE = "IntermediateSampler";
     public static final String UNIFORM_HUD_MAIN = "MainColorSampler";

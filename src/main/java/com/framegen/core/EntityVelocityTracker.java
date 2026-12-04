@@ -50,9 +50,20 @@ public class EntityVelocityTracker {
     ) {
     }
 
-    private final Map<Integer, EntityPoseSnapshot> previousFrameEntities = new HashMap<>();
-    private final Map<Integer, EntityPoseSnapshot> currentFrameEntities = new HashMap<>();
+    private Map<Integer, EntityPoseSnapshot> previousFrameEntities = new HashMap<>();
+    private Map<Integer, EntityPoseSnapshot> currentFrameEntities = new HashMap<>();
     private final List<EntityVelocityQuad> activeVelocityQuads = new ArrayList<>();
+
+    // Preallocated per-instance scratch objects to avoid per-entity GC allocations on the render thread
+    private final Vector4f scratchClip = new Vector4f();
+    private final float[] uvCurrScratch = new float[3];
+    private final float[] uvPrevScratch = new float[3];
+    private final float[] uvCurrStaticScratch = new float[3];
+    private final float[] uvPrevStaticScratch = new float[3];
+    private final float[] cornerScratch = new float[3];
+    private final Matrix4f currVPScratch = new Matrix4f();
+    private final Matrix4f prevVPScratch = new Matrix4f();
+    private final Matrix4f midVPScratch = new Matrix4f();
 
     public EntityVelocityTracker() {
     }
@@ -65,8 +76,9 @@ public class EntityVelocityTracker {
     }
 
     public synchronized void beginFrame() {
-        previousFrameEntities.clear();
-        previousFrameEntities.putAll(currentFrameEntities);
+        Map<Integer, EntityPoseSnapshot> temp = previousFrameEntities;
+        previousFrameEntities = currentFrameEntities;
+        currentFrameEntities = temp;
         currentFrameEntities.clear();
         activeVelocityQuads.clear();
     }
@@ -95,9 +107,9 @@ public class EntityVelocityTracker {
 
         float safeMaxVelUv = Math.max(0.005f, maxVelUv);
 
-        Matrix4f currVP = matrixTracker.getCurrentViewProjectionMatrix();
-        Matrix4f prevVP = matrixTracker.getPreviousViewProjectionMatrix();
-        Matrix4f midVP = matrixTracker.getInterpolatedViewProjection(0.5f);
+        Matrix4f currVP = currVPScratch.set(matrixTracker.getCurrentViewProjectionMatrix());
+        Matrix4f prevVP = prevVPScratch.set(matrixTracker.getPreviousViewProjectionMatrix());
+        Matrix4f midVP = midVPScratch.set(matrixTracker.getInterpolatedViewProjection(0.5f));
 
         double currCamX = matrixTracker.getCurrentCamX();
         double currCamY = matrixTracker.getCurrentCamY();
@@ -141,54 +153,58 @@ public class EntityVelocityTracker {
             }
 
             // 1. Project entity center in Frame N relative to Camera N
-            float[] uvCurrActual = projectWorldToUvAndDepth(
+            if (!projectWorldToUvAndDepth(
                     currVP,
                     (float) (curr.x() - currCamX),
                     (float) (curr.y() + centerOffsetY - currCamY),
-                    (float) (curr.z() - currCamZ)
-            );
-            if (uvCurrActual == null) {
+                    (float) (curr.z() - currCamZ),
+                    uvCurrScratch,
+                    scratchClip
+            )) {
                 continue;
             }
 
             // Frustum check: ignore entities outside the screen viewport
-            if (uvCurrActual[0] < -0.05f || uvCurrActual[0] > 1.05f || uvCurrActual[1] < -0.05f || uvCurrActual[1] > 1.05f) {
+            if (uvCurrScratch[0] < -0.05f || uvCurrScratch[0] > 1.05f || uvCurrScratch[1] < -0.05f || uvCurrScratch[1] > 1.05f) {
                 continue;
             }
 
             // 2. Project entity center in Frame N-1 relative to Camera N-1
-            float[] uvPrevActual = projectWorldToUvAndDepth(
+            if (!projectWorldToUvAndDepth(
                     prevVP,
                     (float) (prev.x() - prevCamX),
                     (float) (prev.y() + centerOffsetY - prevCamY),
-                    (float) (prev.z() - prevCamZ)
-            );
-            if (uvPrevActual == null) {
+                    (float) (prev.z() - prevCamZ),
+                    uvPrevScratch,
+                    scratchClip
+            )) {
                 continue;
             }
 
             // 3. Project midpoint world point as if it were static terrain in both frames
-            float[] uvCurrStatic = projectWorldToUvAndDepth(
+            if (!projectWorldToUvAndDepth(
                     currVP,
                     (float) (midWorldX - currCamX),
                     (float) (midWorldY - currCamY),
-                    (float) (midWorldZ - currCamZ)
-            );
-            float[] uvPrevStatic = projectWorldToUvAndDepth(
+                    (float) (midWorldZ - currCamZ),
+                    uvCurrStaticScratch,
+                    scratchClip
+            ) || !projectWorldToUvAndDepth(
                     prevVP,
                     (float) (midWorldX - prevCamX),
                     (float) (midWorldY - prevCamY),
-                    (float) (midWorldZ - prevCamZ)
-            );
-            if (uvCurrStatic == null || uvPrevStatic == null) {
+                    (float) (midWorldZ - prevCamZ),
+                    uvPrevStaticScratch,
+                    scratchClip
+            )) {
                 continue;
             }
 
             // Residual screen-space motion vector after subtracting rigid camera motion
-            float totalDu = uvCurrActual[0] - uvPrevActual[0];
-            float totalDv = uvCurrActual[1] - uvPrevActual[1];
-            float camDu = uvCurrStatic[0] - uvPrevStatic[0];
-            float camDv = uvCurrStatic[1] - uvPrevStatic[1];
+            float totalDu = uvCurrScratch[0] - uvPrevScratch[0];
+            float totalDv = uvCurrScratch[1] - uvPrevScratch[1];
+            float camDu = uvCurrStaticScratch[0] - uvPrevStaticScratch[0];
+            float camDv = uvCurrStaticScratch[1] - uvPrevStaticScratch[1];
 
             float residualDu = totalDu - camDu;
             float residualDv = totalDv - camDv;
@@ -206,7 +222,7 @@ public class EntityVelocityTracker {
             float minV = 1.0f;
             float maxU = 0.0f;
             float maxV = 0.0f;
-            float maxReverseZDepth = Math.max(uvCurrActual[2], uvPrevActual[2]);
+            float maxReverseZDepth = Math.max(uvCurrScratch[2], uvPrevScratch[2]);
             int validCorners = 0;
 
             for (int ix = -1; ix <= 1; ix += 2) {
@@ -215,13 +231,12 @@ public class EntityVelocityTracker {
                         float relX = (float) (midWorldX + ix * halfW - midCamX);
                         float relY = (float) (baseMidY + iy * fullH - midCamY);
                         float relZ = (float) (midWorldZ + iz * halfW - midCamZ);
-                        float[] cornerUv = projectWorldToUvAndDepth(midVP, relX, relY, relZ);
-                        if (cornerUv != null) {
-                            minU = Math.min(minU, cornerUv[0]);
-                            minV = Math.min(minV, cornerUv[1]);
-                            maxU = Math.max(maxU, cornerUv[0]);
-                            maxV = Math.max(maxV, cornerUv[1]);
-                            maxReverseZDepth = Math.max(maxReverseZDepth, cornerUv[2]);
+                        if (projectWorldToUvAndDepth(midVP, relX, relY, relZ, cornerScratch, scratchClip)) {
+                            minU = Math.min(minU, cornerScratch[0]);
+                            minV = Math.min(minV, cornerScratch[1]);
+                            maxU = Math.max(maxU, cornerScratch[0]);
+                            maxV = Math.max(maxV, cornerScratch[1]);
+                            maxReverseZDepth = Math.max(maxReverseZDepth, cornerScratch[2]);
                             validCorners++;
                         }
                     }
@@ -232,10 +247,10 @@ public class EntityVelocityTracker {
                 continue;
             }
 
-            minU = clamp01(Math.min(minU, Math.min(uvCurrActual[0], uvPrevActual[0])) - SCREEN_BBOX_MARGIN_UV);
-            minV = clamp01(Math.min(minV, Math.min(uvCurrActual[1], uvPrevActual[1])) - SCREEN_BBOX_MARGIN_UV);
-            maxU = clamp01(Math.max(maxU, Math.max(uvCurrActual[0], uvPrevActual[0])) + SCREEN_BBOX_MARGIN_UV);
-            maxV = clamp01(Math.max(maxV, Math.max(uvCurrActual[1], uvPrevActual[1])) + SCREEN_BBOX_MARGIN_UV);
+            minU = clamp01(Math.min(minU, Math.min(uvCurrScratch[0], uvPrevScratch[0])) - SCREEN_BBOX_MARGIN_UV);
+            minV = clamp01(Math.min(minV, Math.min(uvCurrScratch[1], uvPrevScratch[1])) - SCREEN_BBOX_MARGIN_UV);
+            maxU = clamp01(Math.max(maxU, Math.max(uvCurrScratch[0], uvPrevScratch[0])) + SCREEN_BBOX_MARGIN_UV);
+            maxV = clamp01(Math.max(maxV, Math.max(uvCurrScratch[1], uvPrevScratch[1])) + SCREEN_BBOX_MARGIN_UV);
 
             if (maxU <= minU || maxV <= minV) {
                 continue;
@@ -243,13 +258,15 @@ public class EntityVelocityTracker {
 
             // Encode entity's nearest Reverse-Z depth into channel B (used by reproject.fsh to reject occluded entities)
             float entityReverseZDepth = clamp01(maxReverseZDepth);
-            float[] rgba = encodeVelocityToRgba(residualDu, residualDv, entityReverseZDepth, safeMaxVelUv);
+            float r = clamp01(0.5f + (residualDu / (2.0f * safeMaxVelUv)));
+            float g = clamp01(0.5f + (residualDv / (2.0f * safeMaxVelUv)));
+            float b = clamp01(entityReverseZDepth);
 
             activeVelocityQuads.add(new EntityVelocityQuad(
                     curr.entityId(),
                     minU, minV, maxU, maxV,
                     residualDu, residualDv,
-                    rgba[0], rgba[1], rgba[2], rgba[3],
+                    r, g, b, 1.0f,
                     entityReverseZDepth
             ));
         }
@@ -302,11 +319,18 @@ public class EntityVelocityTracker {
         return new float[] { du, dv };
     }
 
-    private static float[] projectWorldToUvAndDepth(Matrix4f vpMatrix, float relX, float relY, float relZ) {
-        Vector4f clip = new Vector4f(relX, relY, relZ, 1.0f);
+    private static boolean projectWorldToUvAndDepth(
+            Matrix4f vpMatrix,
+            float relX,
+            float relY,
+            float relZ,
+            float[] outUvDepth,
+            Vector4f clip
+    ) {
+        clip.set(relX, relY, relZ, 1.0f);
         vpMatrix.transform(clip);
         if (clip.w <= 0.05f || !Float.isFinite(clip.w)) {
-            return null;
+            return false;
         }
         float ndcX = clip.x / clip.w;
         float ndcY = clip.y / clip.w;
@@ -314,11 +338,13 @@ public class EntityVelocityTracker {
         float u = ndcX * 0.5f + 0.5f;
         float v = ndcY * 0.5f + 0.5f;
         if (!Float.isFinite(u) || !Float.isFinite(v) || !Float.isFinite(ndcZ)) {
-            return null;
+            return false;
         }
         // Handle both Reverse-Z [0, 1] and standard [-1, 1] test projection matrices gracefully
-        float reverseZDepth = ndcZ >= 0.0f ? clamp01(ndcZ) : clamp01(0.5f * (1.0f - ndcZ));
-        return new float[] { u, v, reverseZDepth };
+        outUvDepth[0] = u;
+        outUvDepth[1] = v;
+        outUvDepth[2] = ndcZ >= 0.0f ? clamp01(ndcZ) : clamp01(0.5f * (1.0f - ndcZ));
+        return true;
     }
 
     private static float clamp01(float val) {

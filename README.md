@@ -1,5 +1,6 @@
-# Frame Boost 🚀
-### Hardware-Agnostic 2x Frame Generation for Minecraft Java Edition
+# Frame Boost
+
+2x frame generation mod for Minecraft Java Edition (26.3, Fabric, OpenGL 3.3+).
 
 [![Build Status](https://github.com/Sayanthegamer/Frame-boost/actions/workflows/build.yml/badge.svg)](https://github.com/Sayanthegamer/Frame-boost/actions/workflows/build.yml)
 [![Minecraft](https://img.shields.io/badge/Minecraft-26.3-brightgreen.svg)](https://www.minecraft.net/)
@@ -7,39 +8,41 @@
 [![Java](https://img.shields.io/badge/Java-25%2B-orange.svg)](https://openjdk.org/)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Frame Boost (`v1.2.0`)** is a high-performance, open-source **2x Frame Generation** mod for Minecraft Java Edition (Fabric Loader, Blaze3D / OpenGL 3.3+). It doubles perceived visual fluidity across the **3D world, moving entities, particles, and first-person hand/viewmodel** by synthesizing and interleaving an intermediate frame ($T = 0.5$) between base engine frames.
+Frame Boost (`v1.2.1`) synthesizes an intermediate frame at `T = 0.5` between rendered Minecraft frames using GLSL fragment shaders. It reprojects the 3D world from the Reverse-Z depth buffer, applies optical flow for non-rigid motion (water, particles, fire), tracks moving entities in 3D, and separates the first-person hand and 2D HUD so overlays stay sharp.
 
-Unlike proprietary vendor solutions (DLSS 3, FSR 3) or heavy neural network models, Frame Boost runs pure GLSL fragment shaders with sub-millisecond overhead—working natively across **NVIDIA (including mobile MX-series), AMD, Intel, and Apple Silicon GPUs** with zero hardware lock-in.
+Works across NVIDIA (including MX-series laptop GPUs), AMD, Intel, and Apple Silicon GPUs without vendor frame-gen hardware.
 
----
+## How It Works
 
-## ✨ Features (Full 4-Phase Architecture)
+1. **Reverse-Z World Reprojection:** Uses 5-tap cross depth dilation and CPU-side projection direction detection (`uIsForwardZ`) to avoid sky bleed on thin blocks (leaves, fences, grass) while keeping refinement loops single-tap.
+2. **Optical Flow (`F9`):** Symmetric flow estimation at `T = 0.5` for animated textures and particles, skipping static terrain and dominated candidates to save memory bandwidth.
+3. **Per-Entity Motion Vectors:** Reads active entities directly from `ClientLevel`, subtracts camera motion, and applies Reverse-Z depth occlusion culling so background entities do not smear over foreground geometry.
+4. **3-Layer Hand & HUD Compositing:** Isolates the 3D viewmodel from 2D GUI elements (`hud_composite.fsh`), with a top-20% early-out. In `PERF` mode, full-screen `PostHand` copies and 9-tap hand search are skipped by default (`viewmodelInterpInPerfMode = false`) to reduce GPU bandwidth usage.
+5. **Presentation Pacing (`F10`):** Supports `SPLIT` (split-frame interleaving), `UNPACED` (immediate dual swap), and `SLEEP` (half-interval wait).
+6. **F3 Telemetry:** Shows base FPS, effective Hz, CPU render time, shader reprojection time, `Flow`, `Pace`, `Swap`, angular velocity (`Omega`), entity count (`EntMV`), and cap/backend warnings (`[VSYNC CAP]`, `[FPS CAP]`, `[VULKAN UNSUPPORTED]`).
 
-- **⚡ True 2x Visual Fluidity:** Interleaves an intermediate synthesized frame at $T = 0.5$ between every base game frame.
-- **📐 Phase 1A — 5-Tap Cross Reverse-Z Depth Dilation:** Locks onto foreground silhouettes in Mojang's Reverse-Z depth buffer ($1.0 = \text{near}, 0.0 = \text{far}$), eliminating sky bleed on thin geometry (fences, grass, leaves) while keeping refinement loops single-tap for high GPU memory bandwidth.
-- **🌊 Phase 1B — Temporal-Salience Symmetric Optical Flow (`F9` Presets):** Tracks non-rigid motion (particles, animated water/lava/fire) to $T = 0.5$ while bypassing aligned static terrain (`bestRawCost <= 0.025`) and enforcing temporal motion salience so stationary foliage and clouds never shimmer.
-- **🏃 Phase 2 — Depth-Occluded Per-Entity 3D Motion Vectors:** Tracks moving mobs, players, and projectiles in 3D world space, subtracts rigid camera motion to isolate pure entity velocity $(\Delta u_{\text{res}}, \Delta v_{\text{res}})$, and performs per-pixel Reverse-Z depth occlusion culling (`dMid <= entityDepth + tolerance`) so underground cave mobs never warp foreground trees or sky.
-- **🗡️ Phase 3 & 4 — 3-Layer World / Viewmodel / GUI Separation & $T = 0.5$ Hand Interpolation:** Captures the post-`render3dHud` buffer before 2D GUI rendering to isolate the 3D first-person hand from crosshairs/hotbars, synthesizing smooth $T = 0.5$ weapon swings and viewmodel bobbing over the unoccluded $T = 0.5$ world background.
-- **📊 Real-time F3 Telemetry:** Displays base FPS, effective Hz, CPU work time, reprojection duration, active flow preset (`Flow: PERF / QUAL / OFF`), angular velocity (`Omega`), and tracked moving entity count (`EntMV`).
+## Controls
 
----
-
-## 🎮 Keybindings & Controls
-
-| Default Key | Action | Description |
+| Key | Action | Notes |
 | :--- | :--- | :--- |
-| **`F8`** | **Toggle Frame Generation** | Instantly enable or disable 2x frame generation at runtime. |
-| **`F9`** | **Cycle Optical Flow Preset** | Switch live between **`PERFORMANCE`** (4-Tap Fast MX330 Mode), **`QUALITY`** (12-Tap Ultra Mode), and **`OFF`** (Camera + Entity MV Only). |
-| **`F3`** | **Debug Telemetry** | View base FPS, effective Hz, active flow preset, entity MV count, and gating status. |
+| `F8` | Toggle Frame Generation | Enable/disable 2x frame generation at runtime |
+| `F9` | Cycle Optical Flow | `PERF` (4-tap fast) / `QUAL` (12-tap + 3D hand interpolation) / `OFF` |
+| `F10` | Cycle Pacing Mode | `SPLIT` / `UNPACED` / `SLEEP` |
+| `F3` | Debug Overlay | Displays `[FrameGen 2x]` stats and bottleneck warnings |
 
----
+## Recommended Settings
 
-## ⚙️ Configuration
+- **Renderer:** OpenGL (Vulkan is not supported)
+- **Video Settings:** Set **VSync** to `OFF` and **Max Framerate** to `Unlimited`
+- **Presets:** For MX 330 or high-FPS setups, **`F9: PERF` + `F10: UNPACED`** gives the highest frame throughput; use **`F9: QUAL`** if you have extra GPU headroom and want full 3D hand interpolation.
 
-Configuration is automatically saved to `.minecraft/config/framegen.json`:
+## Config
+
+Saved at `.minecraft/config/framegen.json` (schema v3; v1/v2 configs migrate automatically):
 
 ```json
 {
+  "configSchemaVersion": 3,
   "enabled": true,
   "interpolationFactor": 0.5,
   "debugOverlayEnabled": true,
@@ -55,20 +58,19 @@ Configuration is automatically saved to `.minecraft/config/framegen.json`:
   "entityMotionVectorsEnabled": true,
   "entityVelocityMaxUv": 0.125,
   "viewmodelMotionInterpolationEnabled": true,
+  "viewmodelInterpInPerfMode": false,
+  "debugLadderTintEnabled": false,
   "cadencePacingEnabled": false,
-  "debugLadderTintEnabled": false
+  "splitFrameInterleavingEnabled": true
 }
 ```
 
----
+## Building
 
-## 🛠️ Building & Auditing
+Requires **Java 25+** and **Minecraft 26.3** (Fabric):
 
-See [ANTIGRAVITY_AUDIT.md](ANTIGRAVITY_AUDIT.md) for the full automated audit prompt and in-game playtest checklist.
-
-```bash
-# Build and run all unit tests with Gradle (Windows)
+```powershell
 .\gradlew.bat clean check test build --no-daemon --warning-mode all
 ```
 
-Compiled mod JAR will be located in `build/libs/framegen-1.2.0.jar`.
+Output JAR: `build/libs/framegen-1.2.1.jar`.

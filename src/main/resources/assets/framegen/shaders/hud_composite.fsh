@@ -28,6 +28,13 @@ vec4 sampleHandLayer(sampler2D postHandTex, sampler2D worldOnlyTex, vec2 uv) {
 // between Frame N-1 (PrevPostHandSampler) and Frame N (CurrPostHandSampler) using symmetric
 // midpoint trajectory matching over the unoccluded T = 0.5 world background.
 vec4 synthesizeMidpointHand(vec2 uv, vec2 texelSize, float alpha) {
+    // Early-out outside the screen region reachable by the 3D first-person hand / held item
+    vec2 handRegionMin = vec2(0.0, 0.0);
+    vec2 handRegionMax = vec2(1.0, 0.80);
+    if (uv.x < handRegionMin.x || uv.x > handRegionMax.x || uv.y < handRegionMin.y || uv.y > handRegionMax.y) {
+        return vec4(0.0);
+    }
+
     vec4 hCurr0 = sampleHandLayer(CurrPostHandSampler, WorldOnlySampler, uv);
     vec4 hPrev0 = sampleHandLayer(PrevPostHandSampler, PrevWorldOnlySampler, uv);
 

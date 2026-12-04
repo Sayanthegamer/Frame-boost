@@ -1,15 +1,20 @@
 package com.framegen.core;
 
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.world.entity.Entity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 /**
- * Reflection-resilient scene extractor that harvests rendered dynamic entities and their
- * sub-tick interpolated 3D world positions from Minecraft's active ClientLevel
- * without binding to fragile internal obfuscation signatures.
+ * High-speed scene extractor that harvests rendered dynamic entities and their
+ * sub-tick interpolated 3D world positions from Minecraft's active ClientLevel.
+ * Uses direct typed calls for live Minecraft instances and MethodHandle accessors for headless mocks.
  */
 public final class EntitySceneExtractor {
     private static final Logger LOGGER = LoggerFactory.getLogger("EntitySceneExtractor");
@@ -17,21 +22,21 @@ public final class EntitySceneExtractor {
     private static volatile boolean reflectionInitialized = false;
     private static volatile boolean reflectionAvailable = true;
 
-    private static Field mcLevelField;
-    private static Method mcGetCameraEntityMethod;
-    private static Field mcCameraEntityField;
-    private static Field mcPlayerField;
-    private static Method entitiesForRenderingMethod;
+    private static MethodHandle mcLevelGetter;
+    private static MethodHandle mcGetCameraEntityHandle;
+    private static MethodHandle mcCameraEntityGetter;
+    private static MethodHandle mcPlayerGetter;
+    private static MethodHandle entitiesForRenderingHandle;
 
-    private static Method entityGetIdMethod;
-    private static Method entityGetXMethod;
-    private static Method entityGetYMethod;
-    private static Method entityGetZMethod;
-    private static Method entityGetBbWidthMethod;
-    private static Method entityGetBbHeightMethod;
-    private static Field entityXoField;
-    private static Field entityYoField;
-    private static Field entityZoField;
+    private static MethodHandle entityGetIdHandle;
+    private static MethodHandle entityGetXHandle;
+    private static MethodHandle entityGetYHandle;
+    private static MethodHandle entityGetZHandle;
+    private static MethodHandle entityGetBbWidthHandle;
+    private static MethodHandle entityGetBbHeightHandle;
+    private static MethodHandle entityXoGetter;
+    private static MethodHandle entityYoGetter;
+    private static MethodHandle entityZoGetter;
 
     private EntitySceneExtractor() {
     }
@@ -43,6 +48,13 @@ public final class EntitySceneExtractor {
 
         tracker.beginFrame();
 
+        float clampedPartial = Math.max(0.0f, Math.min(1.0f, partialTick));
+
+        if (minecraftInstance instanceof Minecraft mc) {
+            extractEntitiesDirect(mc, clampedPartial, tracker);
+            return;
+        }
+
         if (!reflectionAvailable) {
             return;
         }
@@ -51,81 +63,79 @@ public final class EntitySceneExtractor {
             if (!reflectionInitialized) {
                 initializeReflection(minecraftInstance.getClass());
             }
-            if (!reflectionAvailable || mcLevelField == null || entitiesForRenderingMethod == null) {
+            if (!reflectionAvailable || mcLevelGetter == null || entitiesForRenderingHandle == null) {
                 return;
             }
 
-            Object clientLevel = mcLevelField.get(minecraftInstance);
+            Object clientLevel = mcLevelGetter.invoke(minecraftInstance);
             if (clientLevel == null) {
                 return;
             }
 
             Object cameraEntity = null;
-            if (mcGetCameraEntityMethod != null) {
-                cameraEntity = mcGetCameraEntityMethod.invoke(minecraftInstance);
+            if (mcGetCameraEntityHandle != null) {
+                cameraEntity = mcGetCameraEntityHandle.invoke(minecraftInstance);
             }
-            if (cameraEntity == null && mcCameraEntityField != null) {
-                cameraEntity = mcCameraEntityField.get(minecraftInstance);
+            if (cameraEntity == null && mcCameraEntityGetter != null) {
+                cameraEntity = mcCameraEntityGetter.invoke(minecraftInstance);
             }
-            if (cameraEntity == null && mcPlayerField != null) {
-                cameraEntity = mcPlayerField.get(minecraftInstance);
+            if (cameraEntity == null && mcPlayerGetter != null) {
+                cameraEntity = mcPlayerGetter.invoke(minecraftInstance);
             }
 
-            if (cameraEntity != null && entityGetIdMethod == null) {
+            if (cameraEntity != null && entityGetIdHandle == null) {
                 initializeEntityAccessors(cameraEntity.getClass());
             }
 
             int cameraEntityId = -1;
-            if (cameraEntity != null && entityGetIdMethod != null) {
-                cameraEntityId = (int) entityGetIdMethod.invoke(cameraEntity);
+            if (cameraEntity != null && entityGetIdHandle != null) {
+                cameraEntityId = (int) entityGetIdHandle.invoke(cameraEntity);
             }
 
-            Object iterableObj = entitiesForRenderingMethod.invoke(clientLevel);
+            Object iterableObj = entitiesForRenderingHandle.invoke(clientLevel);
             if (!(iterableObj instanceof Iterable<?> entities)) {
                 return;
             }
-
-            float clampedPartial = Math.max(0.0f, Math.min(1.0f, partialTick));
 
             for (Object entity : entities) {
                 if (entity == null) {
                     continue;
                 }
-                if (entityGetIdMethod == null) {
+                if (entityGetIdHandle == null) {
                     initializeEntityAccessors(entity.getClass());
-                    if (entityGetIdMethod == null) {
+                    if (entityGetIdHandle == null) {
                         break;
                     }
                     if (cameraEntity != null && cameraEntityId == -1) {
-                        cameraEntityId = (int) entityGetIdMethod.invoke(cameraEntity);
+                        cameraEntityId = (int) entityGetIdHandle.invoke(cameraEntity);
                     }
                 }
 
-                int id = (int) entityGetIdMethod.invoke(entity);
+                int id = (int) entityGetIdHandle.invoke(entity);
                 if (id == cameraEntityId) {
                     // Exclude the first-person camera player entity from world entity velocity quads
                     continue;
                 }
 
-                double currX = (double) entityGetXMethod.invoke(entity);
-                double currY = (double) entityGetYMethod.invoke(entity);
-                double currZ = (double) entityGetZMethod.invoke(entity);
+                double currX = (double) entityGetXHandle.invoke(entity);
+                double currY = (double) entityGetYHandle.invoke(entity);
+                double currZ = (double) entityGetZHandle.invoke(entity);
 
                 double renderX = currX;
                 double renderY = currY;
                 double renderZ = currZ;
 
-                if (entityXoField != null && entityYoField != null && entityZoField != null) {
-                    double xo = entityXoField.getDouble(entity);
-                    double yo = entityYoField.getDouble(entity);
-                    double zo = entityZoField.getDouble(entity);
+                if (entityXoGetter != null && entityYoGetter != null && entityZoGetter != null) {
+                    double xo = (double) entityXoGetter.invoke(entity);
+                    double yo = (double) entityYoGetter.invoke(entity);
+                    double zo = (double) entityZoGetter.invoke(entity);
                     renderX = xo + (currX - xo) * clampedPartial;
                     renderY = yo + (currY - yo) * clampedPartial;
                     renderZ = zo + (currZ - zo) * clampedPartial;
                 }
 
-                float width = entityGetBbWidthMethod != null ? (float) entityGetBbWidthMethod.invoke(entity) : 0.6f;
-                float height = entityGetBbHeightMethod != null ? (float) entityGetBbHeightMethod.invoke(entity) : 1.8f;
+                float width = entityGetBbWidthHandle != null ? (float) entityGetBbWidthHandle.invoke(entity) : 0.6f;
+                float height = entityGetBbHeightHandle != null ? (float) entityGetBbHeightHandle.invoke(entity) : 1.8f;
 
                 tracker.recordEntityPose(id, renderX, renderY, renderZ, width, height);
             }
@@ -134,20 +144,52 @@ public final class EntitySceneExtractor {
         }
     }
 
+    private static void extractEntitiesDirect(Minecraft mc, float clampedPartial, EntityVelocityTracker tracker) {
+        ClientLevel level = mc.level;
+        if (level == null) {
+            return;
+        }
+        Entity cameraEntity = mc.getCameraEntity();
+        if (cameraEntity == null) {
+            cameraEntity = mc.player;
+        }
+        int cameraEntityId = cameraEntity != null ? cameraEntity.getId() : -1;
+
+        for (Entity entity : level.entitiesForRendering()) {
+            if (entity == null) {
+                continue;
+            }
+            int id = entity.getId();
+            if (id == cameraEntityId) {
+                continue;
+            }
+            double currX = entity.getX();
+            double currY = entity.getY();
+            double currZ = entity.getZ();
+            double renderX = entity.xo + (currX - entity.xo) * clampedPartial;
+            double renderY = entity.yo + (currY - entity.yo) * clampedPartial;
+            double renderZ = entity.zo + (currZ - entity.zo) * clampedPartial;
+            tracker.recordEntityPose(id, renderX, renderY, renderZ, entity.getBbWidth(), entity.getBbHeight());
+        }
+    }
+
     private static synchronized void initializeReflection(Class<?> mcClass) {
         if (reflectionInitialized) {
             return;
         }
         try {
-            mcLevelField = findField(mcClass, "level");
-            mcGetCameraEntityMethod = findNoArgMethod(mcClass, "getCameraEntity");
-            mcCameraEntityField = findField(mcClass, "cameraEntity");
-            mcPlayerField = findField(mcClass, "player");
-            if (mcLevelField != null) {
-                Class<?> levelType = mcLevelField.getType();
-                entitiesForRenderingMethod = findNoArgMethod(levelType, "entitiesForRendering");
+            MethodHandles.Lookup lookup = MethodHandles.lookup();
+            Field levelField = findField(mcClass, "level");
+            mcLevelGetter = levelField != null ? lookup.unreflectGetter(levelField) : null;
+            mcGetCameraEntityHandle = unreflectNoArgMethod(lookup, mcClass, "getCameraEntity");
+            Field camField = findField(mcClass, "cameraEntity");
+            mcCameraEntityGetter = camField != null ? lookup.unreflectGetter(camField) : null;
+            Field playerField = findField(mcClass, "player");
+            mcPlayerGetter = playerField != null ? lookup.unreflectGetter(playerField) : null;
+            if (levelField != null) {
+                entitiesForRenderingHandle = unreflectNoArgMethod(lookup, levelField.getType(), "entitiesForRendering");
             }
-            if (mcLevelField == null || entitiesForRenderingMethod == null) {
+            if (mcLevelGetter == null || entitiesForRenderingHandle == null) {
                 reflectionAvailable = false;
             }
         } catch (Throwable t) {
@@ -159,17 +201,28 @@ public final class EntitySceneExtractor {
 
     private static synchronized void initializeEntityAccessors(Class<?> entityClass) {
         try {
-            entityGetIdMethod = findNoArgMethod(entityClass, "getId");
-            entityGetXMethod = findNoArgMethod(entityClass, "getX");
-            entityGetYMethod = findNoArgMethod(entityClass, "getY");
-            entityGetZMethod = findNoArgMethod(entityClass, "getZ");
-            entityGetBbWidthMethod = findNoArgMethod(entityClass, "getBbWidth");
-            entityGetBbHeightMethod = findNoArgMethod(entityClass, "getBbHeight");
-            entityXoField = findField(entityClass, "xo");
-            entityYoField = findField(entityClass, "yo");
-            entityZoField = findField(entityClass, "zo");
+            MethodHandles.Lookup lookup = MethodHandles.lookup();
+            entityGetIdHandle = unreflectNoArgMethod(lookup, entityClass, "getId");
+            entityGetXHandle = unreflectNoArgMethod(lookup, entityClass, "getX");
+            entityGetYHandle = unreflectNoArgMethod(lookup, entityClass, "getY");
+            entityGetZHandle = unreflectNoArgMethod(lookup, entityClass, "getZ");
+            entityGetBbWidthHandle = unreflectNoArgMethod(lookup, entityClass, "getBbWidth");
+            entityGetBbHeightHandle = unreflectNoArgMethod(lookup, entityClass, "getBbHeight");
+            entityXoGetter = unreflectGetter(lookup, entityClass, "xo");
+            entityYoGetter = unreflectGetter(lookup, entityClass, "yo");
+            entityZoGetter = unreflectGetter(lookup, entityClass, "zo");
         } catch (Throwable ignored) {
         }
+    }
+
+    private static MethodHandle unreflectGetter(MethodHandles.Lookup lookup, Class<?> clazz, String name) throws IllegalAccessException {
+        Field f = findField(clazz, name);
+        return f != null ? lookup.unreflectGetter(f) : null;
+    }
+
+    private static MethodHandle unreflectNoArgMethod(MethodHandles.Lookup lookup, Class<?> clazz, String name) throws IllegalAccessException {
+        Method m = findNoArgMethod(clazz, name);
+        return m != null ? lookup.unreflect(m) : null;
     }
 
     private static Field findField(Class<?> clazz, String name) {

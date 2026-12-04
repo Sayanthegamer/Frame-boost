@@ -2,6 +2,8 @@ package com.framegen.config;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -16,9 +18,11 @@ public class FrameGenConfig {
     private static final Logger LOGGER = LoggerFactory.getLogger("FrameGenConfig");
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Path DEFAULT_PATH = Paths.get("config", "framegen.json");
+    private static final int CURRENT_SCHEMA_VERSION = 3;
 
     private static FrameGenConfig INSTANCE;
 
+    private int configSchemaVersion = CURRENT_SCHEMA_VERSION;
     private boolean enabled = true;
     private float interpolationFactor = 0.5f;
     private boolean debugOverlayEnabled = true;
@@ -34,11 +38,13 @@ public class FrameGenConfig {
     private boolean entityMotionVectorsEnabled = true;
     private float entityVelocityMaxUv = 0.125f; // max UV displacement encoded into RG8 entity velocity buffer
     private boolean viewmodelMotionInterpolationEnabled = true; // Phase 3: 2x T=0.5 first-person hand & swing interpolation
+    private boolean viewmodelInterpInPerfMode = false; // Skip expensive PostHand copy & 9-tap search in PERF mode
     private boolean debugSkipRender = false;
     private boolean debugLogGlDrift = false;
     private boolean debugLadderTintEnabled = false;
     private boolean debugCalibrationLog = false;
     private boolean cadencePacingEnabled = false;
+    private boolean splitFrameInterleavingEnabled = true;
 
     public FrameGenConfig() {
     }
@@ -53,9 +59,25 @@ public class FrameGenConfig {
     public static FrameGenConfig load(Path path) {
         if (Files.exists(path)) {
             try (BufferedReader reader = Files.newBufferedReader(path)) {
-                FrameGenConfig config = GSON.fromJson(reader, FrameGenConfig.class);
+                JsonObject jsonObject = JsonParser.parseReader(reader).getAsJsonObject();
+                int schemaVersion = jsonObject.has("configSchemaVersion")
+                        ? jsonObject.get("configSchemaVersion").getAsInt()
+                        : 1;
+                FrameGenConfig config = GSON.fromJson(jsonObject, FrameGenConfig.class);
                 if (config != null) {
+                    config.configSchemaVersion = schemaVersion;
+                    boolean migrated = false;
+                    if (config.configSchemaVersion < CURRENT_SCHEMA_VERSION) {
+                        // ADR-0006: Replace blocking render-thread sleep default with zero-sleep split-frame interleaving
+                        config.cadencePacingEnabled = false;
+                        config.splitFrameInterleavingEnabled = true;
+                        config.configSchemaVersion = CURRENT_SCHEMA_VERSION;
+                        migrated = true;
+                    }
                     config.validate();
+                    if (migrated) {
+                        save(config, path);
+                    }
                     return config;
                 }
             } catch (Exception e) {
@@ -153,6 +175,50 @@ public class FrameGenConfig {
     public boolean toggleEnabled() {
         this.enabled = !this.enabled;
         return this.enabled;
+    }
+
+    public boolean toggleCadencePacing() {
+        this.cadencePacingEnabled = !this.cadencePacingEnabled;
+        if (this.cadencePacingEnabled) {
+            this.splitFrameInterleavingEnabled = false;
+        }
+        return this.cadencePacingEnabled;
+    }
+
+    /**
+     * Cycles presentation pacing mode:
+     * 1 (SPLIT-FRAME zero-sleep interleaving) -> 0 (UNPACED immediate) -> 2 (SLEEP legacy wait) -> 1 (SPLIT-FRAME).
+     */
+    public int cyclePacingMode() {
+        int current = getPacingMode();
+        if (current == 1) {
+            this.splitFrameInterleavingEnabled = false;
+            this.cadencePacingEnabled = false;
+            return 0;
+        } else if (current == 0) {
+            this.splitFrameInterleavingEnabled = false;
+            this.cadencePacingEnabled = true;
+            return 2;
+        } else {
+            this.splitFrameInterleavingEnabled = true;
+            this.cadencePacingEnabled = false;
+            return 1;
+        }
+    }
+
+    public int getPacingMode() {
+        if (this.splitFrameInterleavingEnabled) {
+            return 1;
+        }
+        return this.cadencePacingEnabled ? 2 : 0;
+    }
+
+    public String getPacingModeLabel() {
+        return switch (getPacingMode()) {
+            case 1 -> "SPLIT";
+            case 2 -> "SLEEP";
+            default -> "UNPACED";
+        };
     }
 
     /**
@@ -299,6 +365,14 @@ public class FrameGenConfig {
         this.viewmodelMotionInterpolationEnabled = viewmodelMotionInterpolationEnabled;
     }
 
+    public boolean isViewmodelInterpInPerfMode() {
+        return viewmodelInterpInPerfMode;
+    }
+
+    public void setViewmodelInterpInPerfMode(boolean viewmodelInterpInPerfMode) {
+        this.viewmodelInterpInPerfMode = viewmodelInterpInPerfMode;
+    }
+
     public boolean isDebugSkipRender() {
         return debugSkipRender;
     }
@@ -337,5 +411,17 @@ public class FrameGenConfig {
 
     public void setCadencePacingEnabled(boolean cadencePacingEnabled) {
         this.cadencePacingEnabled = cadencePacingEnabled;
+    }
+
+    public boolean isSplitFrameInterleavingEnabled() {
+        return splitFrameInterleavingEnabled;
+    }
+
+    public void setSplitFrameInterleavingEnabled(boolean splitFrameInterleavingEnabled) {
+        this.splitFrameInterleavingEnabled = splitFrameInterleavingEnabled;
+    }
+
+    public int getConfigSchemaVersion() {
+        return configSchemaVersion;
     }
 }
